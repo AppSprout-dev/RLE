@@ -118,31 +118,42 @@ class RawOpenRouterHarness(HeadlessCliHarness):
         resolved_provider_pin: str | None = self.opts.provider
         resolved_model_id: str = model
         last_text = ""
+        discount_unavailable: DiscountRouteUnavailableError | None = None
 
         async with Client(self._mcp_url) as mcp:
             tools = openai_tools_from_mcp(await mcp.list_tools())
             messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
             ended = False
-            for _round in range(self.opts.max_rounds):
+            for round_idx in range(self.opts.max_rounds):
                 try:
                     comp = await self._complete(messages, tools, model)
                 except DiscountRouteUnavailableError as exc:
+                    discount_unavailable = exc
+                    if round_idx == 0:
+                        logger.info(
+                            "raw-openrouter discount route 404 on round 0 — "
+                            "skipping tick: %s",
+                            exc,
+                        )
+                        return TurnResult(
+                            text="",
+                            extras={
+                                "skipped_tick": True,
+                                "skip_reason": str(exc),
+                                "model_id": model,
+                                "routing_mode": self.opts.routing_mode,
+                                "provider_pin": self.opts.provider,
+                                "min_discount_pct": self.opts.min_discount_pct,
+                                "kind": "model-baseline",
+                                "provider": self.opts.provider or "openrouter",
+                            },
+                        )
                     logger.info(
-                        "raw-openrouter discount route 404 — skipping tick: %s", exc,
+                        "raw-openrouter discount route 404 after round %s — "
+                        "keeping accumulated metering: %s",
+                        round_idx, exc,
                     )
-                    return TurnResult(
-                        text="",
-                        extras={
-                            "skipped_tick": True,
-                            "skip_reason": str(exc),
-                            "model_id": model,
-                            "routing_mode": self.opts.routing_mode,
-                            "provider_pin": self.opts.provider,
-                            "min_discount_pct": self.opts.min_discount_pct,
-                            "kind": "model-baseline",
-                            "provider": self.opts.provider or "openrouter",
-                        },
-                    )
+                    break
                 payload = comp.payload
                 p, c, r = extract_usage(payload)
                 prompt_tokens += p
@@ -207,6 +218,10 @@ class RawOpenRouterHarness(HeadlessCliHarness):
         if has_cost:
             extras["cost_usd"] = round(cost_sum, 6)
             extras["cost_source"] = "billed"
+        if discount_unavailable is not None:
+            extras["discount_route_unavailable"] = True
+            extras["skip_reason"] = str(discount_unavailable)
+            extras["min_discount_pct"] = self.opts.min_discount_pct
         return TurnResult(
             text=last_text,
             prompt_tokens=prompt_tokens,

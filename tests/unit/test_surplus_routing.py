@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -240,6 +242,93 @@ class TestEndToEndSurplusLoop:
         assert skipped[0].data["routing_mode"] == "surplus"
         assert skipped[0].data["min_discount_pct"] == 80
         assert skipped[0].data["provider_pin"] == "together"
+
+    async def test_mid_turn_discount_404_keeps_accumulated_metering(self) -> None:
+        payloads: list[dict[str, Any] | BaseException] = [
+            {
+                "id": "gen-round0",
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 4,
+                    "cost": 0.012,
+                    "buyer_cost_micro": 12000,
+                },
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "c1",
+                            "function": {
+                                "name": "research_target",
+                                "arguments": '{"parameters": {"project": "Smithing"}}',
+                            },
+                        }],
+                    },
+                }],
+            },
+            DiscountRouteUnavailableError("Discount route unavailable (HTTP 404): gone"),
+        ]
+
+        async def fake_complete(*_a: Any, **_k: Any) -> dict[str, Any]:
+            item = payloads.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeMcp:
+            async def list_tools(self) -> list[Any]:
+                return [{
+                    "name": "research_target",
+                    "description": "research",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }]
+
+            async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
+                calls.append((name, args))
+                return SimpleNamespace(content=[SimpleNamespace(text=f"{name}-ok")])
+
+            async def __aenter__(self) -> _FakeMcp:
+                return self
+
+            async def __aexit__(self, *_exc: object) -> None:
+                return None
+
+        harness = RawOpenRouterHarness(RawOpenRouterOptions(
+            api_key="sk-surplus-test",
+            base_url="https://surplus.example/min80/v1",
+            model="deepseek/deepseek-v4-pro",
+            routing_mode="surplus",
+            min_discount_pct=80,
+        ))
+        harness._mcp_url = "http://127.0.0.1:9/mcp"
+        harness._http = httpx.AsyncClient()
+        try:
+            with (
+                patch(
+                    "rle.harness.raw_openrouter.harness.Client",
+                    lambda *_a, **_k: _FakeMcp(),
+                ),
+                patch(
+                    "rle.harness.raw_openrouter.harness.complete_chat",
+                    fake_complete,
+                ),
+            ):
+                turn = await harness.send_turn("RLE turn")
+        finally:
+            await harness._http.aclose()
+
+        assert calls == [("research_target", {"parameters": {"project": "Smithing"}})]
+        assert turn.extras.get("skipped_tick") is not True
+        assert turn.prompt_tokens == 11
+        assert turn.completion_tokens == 4
+        assert turn.extras["generation_ids"] == ["gen-round0"]
+        assert turn.extras["request_ids"] == ["gen-round0"]
+        assert turn.extras["cost_usd"] == pytest.approx(0.012)
+        assert turn.extras["buyer_cost_micro"] == 12000
+        assert turn.extras["discount_route_unavailable"] is True
 
     async def test_surplus_200_logs_full_provenance_to_events_and_cost_snapshot(
         self, tmp_path: Path,
