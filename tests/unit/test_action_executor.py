@@ -65,13 +65,54 @@ class TestExecute:
         assert result.total == 0
 
     async def test_pending_upstream_action_succeeds(self) -> None:
-        """Actions pending upstream PRs pass through without error."""
+        """Valid haul_resource alias resolves to work_priority and executes."""
         client = AsyncMock()
         executor = ActionExecutor(client)
-        plan = _make_plan(Action(action_type="haul_resource"))
+        plan = _make_plan(
+            Action(
+                action_type="haul_resource",
+                target_colonist_id="1",
+                parameters={"Hauling": 1},
+            )
+        )
         result = await executor.execute(plan)
         assert result.executed == 1
         assert result.failed == 0
+
+    async def test_missing_colonist_id_fails_visibly(self) -> None:
+        """Pawn-targeting actions without a colonist ID fail for parity with MCP."""
+        client = AsyncMock()
+        executor = ActionExecutor(client)
+        plan = _make_plan(Action(action_type="draft", parameters={"is_drafted": True}))
+        result = await executor.execute(plan)
+        assert result.executed == 0
+        assert result.failed == 1
+        assert result.outcomes[0].success is False
+        assert "target_colonist_id is required" in (result.outcomes[0].error or "")
+        client.draft_colonist.assert_not_awaited()
+
+    async def test_toggle_power_missing_building_id_fails_visibly(self) -> None:
+        """toggle_power without building_id fails instead of silently succeeding."""
+        client = AsyncMock()
+        executor = ActionExecutor(client)
+        plan = _make_plan(Action(action_type="toggle_power", parameters={"power_on": False}))
+        result = await executor.execute(plan)
+        assert result.executed == 0
+        assert result.failed == 1
+        assert result.outcomes[0].success is False
+        assert "building_id" in (result.outcomes[0].error or "")
+        client.toggle_power.assert_not_awaited()
+
+    async def test_unknown_endpoint_fails_visibly(self) -> None:
+        """Unknown endpoints fail instead of silently counting as executed."""
+        client = AsyncMock()
+        executor = ActionExecutor(client)
+        plan = _make_plan(Action(action_type="nonexistent_write_action", parameters={}))
+        result = await executor.execute(plan)
+        assert result.executed == 0
+        assert result.failed == 1
+        assert result.outcomes[0].success is False
+        assert "Unknown action endpoint" in (result.outcomes[0].error or "")
 
 
 class TestOutcomes:

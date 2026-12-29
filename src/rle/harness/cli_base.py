@@ -342,13 +342,18 @@ class HeadlessCliHarness(BaseHarness, ABC):
             logger.warning("%s turn timed out after %.0fs (tick %d)",
                            self.name, self.options.turn_timeout_s, tick)
             await self.abort_turn()
+        except asyncio.CancelledError:
+            # Synchronously fence out new MCP writes before unwinding so no
+            # late write enters while the loop drains via on_step_timeout().
+            session.ledger.begin_closing()
+            raise
         except HarnessStepError as exc:
             status = "agent_error"
             logger.warning("%s agent error (tick %d): %s", self.name, tick, exc)
             turn = TurnResult(text=str(exc))
         latency_ms = round((_time.monotonic() - t0) * 1000, 1)
 
-        step = session.ledger.finish()
+        step = await session.ledger.drain_and_finish()
         if status == "success":
             self.parse_successes += 1
         else:
@@ -372,6 +377,42 @@ class HeadlessCliHarness(BaseHarness, ABC):
         extras = {**step.extras, "status": status, "latency_ms": latency_ms, **turn.extras}
         return StepResult(
             plan=step.plan, execution=step.execution, proposals=step.proposals, extras=extras,
+        )
+
+    async def on_step_timeout(self, state: GameState, tick: int) -> StepResult | None:
+        """Fence, abort, drain, and close the active MCP ledger on loop timeout."""
+        if self._session is None:
+            return None
+        ledger = self._session.ledger
+        ledger.begin_closing()
+        try:
+            await self.abort_turn()
+        except Exception:
+            logger.debug("abort_turn failed during loop timeout", exc_info=True)
+        step = await ledger.drain_and_finish()
+        self.parse_failures += 1
+        n_actions = len(step.plan.actions)
+        self.deliberation_log.append({
+            "tick": tick,
+            "agent": self.name,
+            "status": "loop_timeout",
+            "num_actions": n_actions,
+            "summary": step.plan.summary,
+            "latency_ms": 0.0,
+        })
+        self.ctx.emit(
+            EventType.ERROR,
+            tick,
+            agent=self.name,
+            num_actions=n_actions,
+            summary=step.plan.summary,
+            error_type="loop_timeout",
+        )
+        return StepResult(
+            plan=step.plan,
+            execution=step.execution,
+            proposals=step.proposals,
+            extras={**step.extras, "status": "loop_timeout"},
         )
 
     async def _run_turn(self, prompt: str, ledger: TickLedger) -> TurnResult:

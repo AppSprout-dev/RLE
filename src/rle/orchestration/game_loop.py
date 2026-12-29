@@ -236,7 +236,8 @@ class RLEGameLoop:
                 EventType.ERROR, tick_num, agent=self._harness.name,
                 error_type="harness_timeout", timeout_s=timeout,
             )
-            step = empty
+            recovered = await self._harness.on_step_timeout(state, tick_num)
+            step = recovered if recovered is not None else empty
         except HarnessStepError as exc:
             logger.warning(
                 "Harness %s step failed (tick %d): %s", self._harness.name, tick_num, exc,

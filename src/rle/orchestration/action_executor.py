@@ -160,10 +160,10 @@ class ActionExecutor:
         if endpoint == "tend" and (not cid or cid == "0"):
             cid = str(params.get("patient_pawn_id") or params.get("patient_id") or "")
 
-        # Skip pawn-targeting actions with no valid colonist ID
+        # Pawn-targeting actions without a valid colonist ID fail visibly so
+        # Felix, raw, and MCP harnesses are scored identically.
         if endpoint in _NEEDS_PAWN and (not cid or cid == "0"):
-            logger.info("Skipping %s: no valid colonist ID", endpoint)
-            return
+            raise ValueError("target_colonist_id is required for this action")
 
         # Try specialized handler first (handles parameter mapping)
         handler = _SPECIALIZED_HANDLERS.get(endpoint)
@@ -174,8 +174,7 @@ class ActionExecutor:
         # Generic fallback: look up in WRITE_CATALOG and call directly
         catalog_entry = WRITE_CATALOG.get(endpoint)
         if catalog_entry is None:
-            logger.debug("Unknown endpoint: %s", endpoint)
-            return
+            raise ValueError(f"Unknown action endpoint: {endpoint!r}")
 
         entry = cast(dict[str, str], catalog_entry)
         await self._client.call(entry["method"], entry["path"], json=params)
@@ -350,8 +349,7 @@ class ActionExecutor:
     async def _h_toggle_power(self, cid: str, params: dict[str, Any]) -> None:
         building_id = params.get("building_id")
         if not building_id:
-            logger.info("Skipping toggle_power: no building_id")
-            return
+            raise ValueError("toggle_power requires a 'building_id' parameter")
         await self._client.toggle_power(
             building_id=int(building_id), power_on=params.get("power_on", True)
         )
