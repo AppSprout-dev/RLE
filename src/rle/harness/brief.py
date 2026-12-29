@@ -10,7 +10,10 @@ what the benchmark measures.
 
 from __future__ import annotations
 
-from typing import Any, cast
+import copy
+import hashlib
+import json
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict
 
@@ -18,6 +21,8 @@ from rle.rimapi.api_catalog import visible_write_catalog
 from rle.rimapi.schemas import GameState, is_research_bench_def
 from rle.rimapi.sse_client import RimAPIEvent
 from rle.scenarios.schema import ScenarioConfig
+
+BriefMode = Literal["full", "delta"]
 
 # Colonist fields worth a harness's attention (full dumps blow context budgets).
 _COLONIST_FIELDS = (
@@ -159,6 +164,7 @@ def state_snapshot(state: GameState) -> dict[str, Any]:
         "research": state.research.model_dump(),
         "research_bench_present": research_bench_present(state),
         "threats": [t.model_dump() for t in state.threats],
+        "alerts": [a.model_dump() for a in state.alerts],
         "weather": state.weather.model_dump(),
         "map": {
             "size": state.map.size,
@@ -170,6 +176,116 @@ def state_snapshot(state: GameState) -> dict[str, Any]:
             "rooms": len([r for r in state.map.rooms if r.size > 1]),
         },
     }
+
+
+def brief_state_hash(snapshot: dict[str, Any]) -> str:
+    """Canonical SHA-256 hex digest over a ``state_snapshot`` dictionary."""
+    raw = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _diff_colonists(
+    prev_list: list[dict[str, Any]],
+    curr_list: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    prev_by_id = {str(c.get("colonist_id", idx)): c for idx, c in enumerate(prev_list)}
+    curr_by_id = {str(c.get("colonist_id", idx)): c for idx, c in enumerate(curr_list)}
+    prev_order = [str(c.get("colonist_id", idx)) for idx, c in enumerate(prev_list)]
+    curr_order = [str(c.get("colonist_id", idx)) for idx, c in enumerate(curr_list)]
+
+    changed: list[dict[str, Any]] = []
+    for cid in curr_order:
+        curr_c = curr_by_id[cid]
+        prev_c = prev_by_id.get(cid)
+        if prev_c is None:
+            changed.append(copy.deepcopy(curr_c))
+        else:
+            patch = {
+                k: copy.deepcopy(v) for k, v in curr_c.items() if prev_c.get(k) != v
+            }
+            if patch:
+                patch["colonist_id"] = curr_c.get("colonist_id")
+                changed.append(patch)
+
+    removed = [cid for cid in prev_order if cid not in curr_by_id]
+    order_changed = prev_order != curr_order
+    if not changed and not removed and not order_changed:
+        return None
+    out: dict[str, Any] = {}
+    if changed:
+        out["changed"] = changed
+    if removed:
+        out["removed"] = removed
+    if order_changed:
+        out["order"] = curr_order
+    return out
+
+
+def compute_brief_state_delta(
+    prev_state: dict[str, Any],
+    curr_state: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute a compact, lossless diff between consecutive ``state_snapshot`` dicts."""
+    delta: dict[str, Any] = {}
+    for key, curr_val in curr_state.items():
+        if key not in prev_state:
+            delta[key] = copy.deepcopy(curr_val)
+            continue
+        prev_val = prev_state[key]
+        if key == "colonists" and isinstance(prev_val, list) and isinstance(curr_val, list):
+            col_diff = _diff_colonists(prev_val, curr_val)
+            if col_diff is not None:
+                delta[key] = col_diff
+        elif isinstance(prev_val, dict) and isinstance(curr_val, dict):
+            sub = {k: copy.deepcopy(v) for k, v in curr_val.items() if prev_val.get(k) != v}
+            removed_keys = [k for k in prev_val if k not in curr_val]
+            if removed_keys:
+                sub["__removed__"] = removed_keys
+            if sub:
+                delta[key] = sub
+        elif prev_val != curr_val:
+            delta[key] = copy.deepcopy(curr_val)
+    return delta
+
+
+def reconstruct_brief_state(
+    prev_state: dict[str, Any],
+    delta: dict[str, Any],
+) -> dict[str, Any]:
+    """Losslessly reconstruct ``curr_state`` from ``prev_state`` and ``delta``."""
+    out = copy.deepcopy(prev_state)
+    for key, patch in delta.items():
+        if key == "colonists" and isinstance(patch, dict) and isinstance(out.get(key), list):
+            existing = {
+                str(c.get("colonist_id", idx)): copy.deepcopy(c)
+                for idx, c in enumerate(out[key])
+            }
+            order = [str(c.get("colonist_id", idx)) for idx, c in enumerate(out[key])]
+            for rem in patch.get("removed", []):
+                existing.pop(str(rem), None)
+                if str(rem) in order:
+                    order.remove(str(rem))
+            for entry in patch.get("changed", []):
+                cid = str(entry.get("colonist_id"))
+                if cid in existing:
+                    existing[cid].update(copy.deepcopy(entry))
+                else:
+                    existing[cid] = copy.deepcopy(entry)
+                    order.append(cid)
+            final_order = patch.get("order", order)
+            out[key] = [existing[str(cid)] for cid in final_order if str(cid) in existing]
+        elif isinstance(patch, dict) and isinstance(out.get(key), dict):
+            merged = copy.deepcopy(out[key])
+            for rem in patch.get("__removed__", []):
+                merged.pop(rem, None)
+            for k, v in patch.items():
+                if k == "__removed__":
+                    continue
+                merged[k] = copy.deepcopy(v)
+            out[key] = merged
+        else:
+            out[key] = copy.deepcopy(patch)
+    return out
 
 
 class ScenarioBrief(BaseModel):
@@ -185,9 +301,42 @@ class ScenarioBrief(BaseModel):
     map_summary: str | None
     recent_events: list[dict[str, Any]]
     actions: list[dict[str, Any]]
+    brief_mode: BriefMode = "full"
+    is_keyframe: bool = True
+    base_tick: int | None = None
+    state_hash: str = ""
+    state_delta: dict[str, Any] | None = None
+    map_summary_changed: bool = True
 
-    def to_text(self) -> str:
-        """Plain-text rendering for prompt-based harnesses."""
+    def to_text(self, *, full: bool = False) -> str:
+        """Plain-text rendering for prompt-based harnesses.
+
+        When ``brief_mode="delta"`` and this tick is not a keyframe, emits a
+        compact structured diff unless ``full=True`` is requested.
+        """
+        if not full and self.brief_mode == "delta" and not self.is_keyframe:
+            parts = [
+                f"# RimWorld colony — tick {self.tick}, day {self.day} "
+                f"(run progress {self.macro_time:.0%}, delta from tick {self.base_tick}, "
+                f"state_hash={self.state_hash[:12]})",
+            ]
+            if self.map_summary_changed and self.map_summary:
+                parts.append(f"## MAP_SUMMARY (changed)\n{self.map_summary}")
+            delta_payload = self.state_delta or {}
+            if delta_payload:
+                parts.append("## State delta\n" + _render(delta_payload))
+            else:
+                parts.append("## State delta\n(no state changes)")
+            if self.recent_events:
+                parts.append(
+                    "## Recent events\n"
+                    + "\n".join(f"- {e['event_type']}: {e['data']}" for e in self.recent_events),
+                )
+            parts.append(
+                "Call get_brief(full=true) for full state, MAP_SUMMARY, and action catalog.",
+            )
+            return "\n\n".join(parts)
+
         parts = [
             f"# RimWorld colony — tick {self.tick}, day {self.day} "
             f"(run progress {self.macro_time:.0%})",
@@ -238,17 +387,45 @@ def build_brief(
     macro_time: float,
     scenario: ScenarioConfig | None = None,
     events: list[RimAPIEvent] | None = None,
+    brief_mode: BriefMode = "full",
+    prev_brief: ScenarioBrief | None = None,
+    keyframe_interval: int = 10,
 ) -> ScenarioBrief:
+    curr_snapshot = state_snapshot(state)
+    curr_hash = brief_state_hash(curr_snapshot)
+    curr_map_summary = build_map_summary(state)
+
+    is_keyframe = (
+        brief_mode == "full"
+        or prev_brief is None
+        or tick == 0
+        or (keyframe_interval > 0 and tick % keyframe_interval == 0)
+    )
+    state_delta: dict[str, Any] | None = None
+    base_tick: int | None = None
+    map_changed = True
+    if not is_keyframe:
+        assert prev_brief is not None
+        base_tick = prev_brief.tick
+        state_delta = compute_brief_state_delta(prev_brief.state, curr_snapshot)
+        map_changed = curr_map_summary != prev_brief.map_summary
+
     return ScenarioBrief(
         tick=tick,
         day=state.colony.day,
         macro_time=macro_time,
         goals=scenario_goals(scenario),
-        state=state_snapshot(state),
-        map_summary=build_map_summary(state),
+        state=curr_snapshot,
+        map_summary=curr_map_summary,
         recent_events=[
             {"event_type": e.event_type, "data": str(e.data)[:200]}
             for e in (events or [])[:_MAX_EVENTS]
         ],
         actions=action_catalog(),
+        brief_mode=brief_mode,
+        is_keyframe=is_keyframe,
+        base_tick=base_tick,
+        state_hash=curr_hash,
+        state_delta=state_delta,
+        map_summary_changed=map_changed,
     )

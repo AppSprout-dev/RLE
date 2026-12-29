@@ -118,13 +118,13 @@ class McpSession:
             path = f"{path}?{query}"
         return await self.client.call(str(entry.get("method", "GET")), path)
 
-    def brief_text(self) -> str:
+    def brief_text(self, *, full: bool = False) -> str:
         if not self.ledger.active or self.brief is None:
             return (
                 "No tick is in progress. The environment will prompt you when the "
                 "next turn starts."
             )
-        return self.brief.to_text()
+        return self.brief.to_text(full=full)
 
     def state_json(self) -> dict[str, Any]:
         if self.brief is None:

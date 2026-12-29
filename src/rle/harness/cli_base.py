@@ -22,7 +22,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, ConfigDict, Field
 
 from rle.config import RLEConfig
-from rle.harness.brief import ScenarioBrief, build_brief
+from rle.harness.brief import BriefMode, ScenarioBrief, build_brief
 from rle.harness.protocol import BaseHarness, HarnessContext, HarnessStepError, StepResult
 from rle.mcp.host import McpHost
 from rle.mcp.ledger import TickLedger
@@ -73,6 +73,18 @@ class HeadlessCliOptions(BaseModel):
     extra_instructions: str = Field(
         default="",
         description="Appended to every turn prompt (harness-side prompt engineering).",
+    )
+    brief_mode: BriefMode = Field(
+        default="full",
+        description=(
+            "Observation compression mode: 'full' sends the complete ScenarioBrief "
+            "every tick; 'delta' sends full keyframes and compact state diffs between them."
+        ),
+    )
+    brief_keyframe_interval: int = Field(
+        default=10,
+        ge=1,
+        description="Ticks between full keyframe briefs when brief_mode='delta'.",
     )
     mcp_container_reachable: bool | None = Field(
         default=None,
@@ -225,6 +237,7 @@ class HeadlessCliHarness(BaseHarness, ABC):
         self._host: McpHost | None = None
         self._agent_mcp_url: str | None = None
         self._agent_started = False
+        self._prev_brief: ScenarioBrief | None = None
 
     # ------------------------------------------------------------------
     # Tool-specific hooks
@@ -274,6 +287,7 @@ class HeadlessCliHarness(BaseHarness, ABC):
         self._session = McpSession(
             client=ctx.client, executor=ActionExecutor(ctx.client), ledger=ledger, emit=ctx.emit,
         )
+        self._prev_brief = None
         listen = self.options.mcp_listen(ctx.config)
         self._host = McpHost(build_server(self._session), listen)
         bind_url = await self._host.start()
@@ -325,8 +339,16 @@ class HeadlessCliHarness(BaseHarness, ABC):
     ) -> StepResult:
         session = self.session
         brief = build_brief(
-            state, tick=tick, macro_time=macro_time, scenario=self.ctx.scenario, events=events,
+            state,
+            tick=tick,
+            macro_time=macro_time,
+            scenario=self.ctx.scenario,
+            events=events,
+            brief_mode=self.options.brief_mode,
+            prev_brief=self._prev_brief,
+            keyframe_interval=self.options.brief_keyframe_interval,
         )
+        self._prev_brief = brief
         session.begin_tick(tick, state, brief)
         prompt = self.render_prompt(brief)
 
