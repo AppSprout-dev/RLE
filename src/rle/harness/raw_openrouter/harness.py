@@ -16,7 +16,11 @@ from mcp.client.client import Client
 
 from rle.harness.cli_base import HeadlessCliHarness, TurnResult
 from rle.harness.protocol import HarnessStepError
-from rle.harness.raw_openrouter.auth import resolve_api_key, resolve_base_url
+from rle.harness.raw_openrouter.auth import (
+    missing_api_key_message,
+    resolve_api_key,
+    resolve_base_url,
+)
 from rle.harness.raw_openrouter.openai_compat import (
     ChatCompletionResult,
     DiscountRouteUnavailableError,
@@ -55,11 +59,19 @@ class RawOpenRouterHarness(HeadlessCliHarness):
         self._inflight: asyncio.Task[ChatCompletionResult] | None = None
 
     def _api_key(self) -> str:
-        key = resolve_api_key(self.opts.api_key, self.ctx.config.openrouter_api_key)
+        base_url = self._base_url()
+        key = resolve_api_key(
+            self.opts.api_key,
+            self.ctx.config.openrouter_api_key,
+            routing_mode=self.opts.routing_mode,
+            base_url=base_url,
+        )
         if key is None:
             raise HarnessStepError(
-                "OPENROUTER_API_KEY is not set — export it or pass "
-                "--harness-opt api_key=...",
+                missing_api_key_message(
+                    routing_mode=self.opts.routing_mode,
+                    base_url=base_url,
+                ),
             )
         return key
 

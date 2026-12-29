@@ -11,7 +11,13 @@ from importlib.util import find_spec
 from pydantic import BaseModel
 
 from rle.harness.protocol import Availability, BaseHarness, HarnessContext
-from rle.harness.raw_openrouter.auth import config_openrouter_key, resolve_api_key
+from rle.harness.raw_openrouter.auth import (
+    config_openrouter_key,
+    missing_api_key_message,
+    resolve_api_key,
+    resolve_base_url,
+    surplus_api_key,
+)
 
 RAW_OPENROUTER_DESCRIPTION = (
     "MODEL BASELINE: OpenRouter OpenAI-compat chat completions, one "
@@ -30,10 +36,14 @@ class RawOpenRouterPlugin:
             return Availability.missing(
                 "mcp extra is not installed — `uv sync --extra mcp`",
             )
-        if resolve_api_key(config_key=config_openrouter_key()) is None:
+        if (
+            resolve_api_key(config_key=config_openrouter_key()) is None
+            and surplus_api_key() is None
+        ):
             return Availability.missing(
                 "OPENROUTER_API_KEY is not set — export it or pass "
-                "--harness-opt api_key=...",
+                "--harness-opt api_key=... "
+                "(surplus runs may instead export SURPLUS_API_KEY)",
             )
         return Availability.available()
 
@@ -47,10 +57,18 @@ class RawOpenRouterPlugin:
         from rle.harness.raw_openrouter.options import RawOpenRouterOptions  # noqa: PLC0415
 
         assert isinstance(options, RawOpenRouterOptions)
-        if resolve_api_key(options.api_key, ctx.config.openrouter_api_key) is None:
+        base_url = resolve_base_url(options.base_url, ctx.config.provider_base_url)
+        if resolve_api_key(
+            options.api_key,
+            ctx.config.openrouter_api_key,
+            routing_mode=options.routing_mode,
+            base_url=base_url,
+        ) is None:
             raise RuntimeError(
-                "OPENROUTER_API_KEY is not set; export it or pass "
-                "--harness-opt api_key=...",
+                missing_api_key_message(
+                    routing_mode=options.routing_mode,
+                    base_url=base_url,
+                ),
             )
         return RawOpenRouterHarness(options)
 

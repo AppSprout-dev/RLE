@@ -24,8 +24,10 @@ class RawOpenRouterOptions(HeadlessCliOptions):
     api_key: str | None = Field(
         default=None,
         description=(
-            "OpenRouter API key. Defaults to OPENROUTER_API_KEY / "
-            "RLEConfig.openrouter_api_key (OPENAI_API_KEY last)."
+            "API key for this destination. Explicit value always wins. "
+            "Surplus routing then uses SURPLUS_API_KEY. OpenRouter hosts "
+            "fall back to OPENROUTER_API_KEY / RLEConfig.openrouter_api_key "
+            "(OPENAI_API_KEY last). Other hosts never inherit those fallbacks."
         ),
     )
     base_url: str | None = Field(
