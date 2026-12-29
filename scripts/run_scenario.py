@@ -11,6 +11,13 @@ import random
 import sys
 from pathlib import Path
 
+from rle.cli_run import (
+    add_eval_run_args,
+    apply_brief_mode,
+    make_replay_recorder,
+    persist_replay_bundle,
+    replay_output_path,
+)
 from rle.config import RLEConfig
 from rle.harness import (
     HarnessContext,
@@ -185,7 +192,13 @@ async def main(args: argparse.Namespace) -> None:
     config = RLEConfig(**overrides) if overrides else RLEConfig()  # type: ignore[arg-type]
 
     harness_name = selected_harnesses(args, config)[0]
-    harness_options = harness_options_for(harness_name, args, config)
+    try:
+        harness_options = apply_brief_mode(
+            harness_name, harness_options_for(harness_name, args, config), args.brief_mode,
+        )
+    except HarnessOptionsError as exc:
+        exit_with_harness_error(exc)
+        return
     print(f"Harness: {harness_name} {harness_options or ''}".rstrip())
 
     scorer = CompositeScorer(scenario.scoring_weights or None)
@@ -289,6 +302,15 @@ async def main(args: argparse.Namespace) -> None:
             exit_with_harness_error(exc)
             return
 
+        replay_recorder = None
+        if args.replay_bundle:
+            replay_recorder = make_replay_recorder(
+                scenario=scenario,
+                harness=harness.name,
+                model=config.model,
+                seed=args.seed,
+                routing_mode=str(harness_options.get("routing_mode") or "direct"),
+            )
         loop = RLEGameLoop(
             config, client,
             expected_duration_days=scenario.expected_duration_days,
@@ -307,12 +329,22 @@ async def main(args: argparse.Namespace) -> None:
             harness=harness,
             harness_context=harness_ctx,
             scenario=scenario,
+            replay_recorder=replay_recorder,
         )
         try:
             await loop.run(max_ticks=max_ticks)
         finally:
             sse.stop()
             sse_task.cancel()
+        if replay_recorder is not None and args.replay_bundle:
+            persist_replay_bundle(
+                replay_recorder,
+                replay_output_path(
+                    Path(args.replay_bundle),
+                    harness=harness.name,
+                    scenario_slug=scenario_path.stem,
+                ),
+            )
 
     # Output
     _print_results(loop, recorder)
@@ -487,4 +519,5 @@ if __name__ == "__main__":
         help="Override completion token price (USD per million tokens).",
     )
     parser.add_argument("--log-level", default="INFO", help="Logging level")
+    add_eval_run_args(parser)
     asyncio.run(main(parser.parse_args()))
