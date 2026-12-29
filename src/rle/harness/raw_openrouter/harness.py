@@ -18,12 +18,20 @@ from rle.harness.cli_base import HeadlessCliHarness, TurnResult
 from rle.harness.protocol import HarnessStepError
 from rle.harness.raw_openrouter.auth import resolve_api_key, resolve_base_url
 from rle.harness.raw_openrouter.openai_compat import (
+    ChatCompletionResult,
+    DiscountRouteUnavailableError,
     assistant_message,
+    build_provider_routing,
     complete_chat,
+    complete_chat_with_meta,
+    extract_buyer_cost_micro,
     extract_cost_usd,
     extract_generation_id,
+    extract_provider_pin,
+    extract_request_id,
     extract_usage,
     history_assistant_message,
+    is_discount_route_url,
     mcp_result_text,
     openai_tools_from_mcp,
     openrouter_headers,
@@ -32,6 +40,8 @@ from rle.harness.raw_openrouter.openai_compat import (
 from rle.harness.raw_openrouter.options import RawOpenRouterOptions
 
 logger = logging.getLogger(__name__)
+
+_ORIG_COMPLETE_CHAT = complete_chat
 
 
 class RawOpenRouterHarness(HeadlessCliHarness):
@@ -42,7 +52,7 @@ class RawOpenRouterHarness(HeadlessCliHarness):
         self.opts = options
         self._mcp_url: str | None = None
         self._http: httpx.AsyncClient | None = None
-        self._inflight: asyncio.Task[dict[str, Any]] | None = None
+        self._inflight: asyncio.Task[ChatCompletionResult] | None = None
 
     def _api_key(self) -> str:
         key = resolve_api_key(self.opts.api_key, self.ctx.config.openrouter_api_key)
@@ -73,12 +83,13 @@ class RawOpenRouterHarness(HeadlessCliHarness):
                 self._api_key(),
                 referer=self.opts.http_referer,
                 title=self.opts.x_title,
+                min_discount_pct=self.opts.min_discount_pct,
             ),
             timeout=self.opts.turn_timeout_s,
         )
         logger.info(
-            "raw-openrouter model=%s base=%s MCP %s",
-            self._model(), self._base_url(), mcp_url,
+            "raw-openrouter model=%s base=%s mode=%s MCP %s",
+            self._model(), self._base_url(), self.opts.routing_mode, mcp_url,
         )
 
     async def send_turn(self, prompt: str) -> TurnResult:
@@ -87,8 +98,13 @@ class RawOpenRouterHarness(HeadlessCliHarness):
         model = self._model()
         prompt_tokens = completion_tokens = reasoning_tokens = 0
         gen_ids: list[str] = []
+        request_ids: list[str] = []
         cost_sum = 0.0
         has_cost = False
+        buyer_cost_micro_sum = 0
+        has_buyer_cost_micro = False
+        resolved_provider_pin: str | None = self.opts.provider
+        resolved_model_id: str = model
         last_text = ""
 
         async with Client(self._mcp_url) as mcp:
@@ -96,7 +112,26 @@ class RawOpenRouterHarness(HeadlessCliHarness):
             messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
             ended = False
             for _round in range(self.opts.max_rounds):
-                payload = await self._complete(messages, tools, model)
+                try:
+                    comp = await self._complete(messages, tools, model)
+                except DiscountRouteUnavailableError as exc:
+                    logger.info(
+                        "raw-openrouter discount route 404 — skipping tick: %s", exc,
+                    )
+                    return TurnResult(
+                        text="",
+                        extras={
+                            "skipped_tick": True,
+                            "skip_reason": str(exc),
+                            "model_id": model,
+                            "routing_mode": self.opts.routing_mode,
+                            "provider_pin": self.opts.provider,
+                            "min_discount_pct": self.opts.min_discount_pct,
+                            "kind": "model-baseline",
+                            "provider": self.opts.provider or "openrouter",
+                        },
+                    )
+                payload = comp.payload
                 p, c, r = extract_usage(payload)
                 prompt_tokens += p
                 completion_tokens += c
@@ -104,6 +139,15 @@ class RawOpenRouterHarness(HeadlessCliHarness):
                 gen_id = extract_generation_id(payload)
                 if gen_id:
                     gen_ids.append(gen_id)
+                if comp.request_id:
+                    request_ids.append(comp.request_id)
+                if comp.buyer_cost_micro is not None:
+                    buyer_cost_micro_sum += comp.buyer_cost_micro
+                    has_buyer_cost_micro = True
+                if comp.provider_pin:
+                    resolved_provider_pin = comp.provider_pin
+                if comp.model_id:
+                    resolved_model_id = comp.model_id
                 cost = extract_cost_usd(payload)
                 if cost is not None:
                     cost_sum += cost
@@ -137,8 +181,17 @@ class RawOpenRouterHarness(HeadlessCliHarness):
         extras: dict[str, Any] = {
             "generation_ids": gen_ids,
             "kind": "model-baseline",
-            "provider": "openrouter",
+            "provider": self.opts.provider or "openrouter",
+            "model_id": resolved_model_id,
+            "routing_mode": self.opts.routing_mode,
         }
+        if request_ids:
+            extras["request_id"] = request_ids[-1]
+            extras["request_ids"] = request_ids
+        if resolved_provider_pin:
+            extras["provider_pin"] = resolved_provider_pin
+        if has_buyer_cost_micro:
+            extras["buyer_cost_micro"] = buyer_cost_micro_sum
         if has_cost:
             extras["cost_usd"] = round(cost_sum, 6)
             extras["cost_source"] = "billed"
@@ -155,11 +208,49 @@ class RawOpenRouterHarness(HeadlessCliHarness):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         model: str,
-    ) -> dict[str, Any]:
+    ) -> ChatCompletionResult:
         assert self._http is not None
-        task = asyncio.create_task(
-            complete_chat(self._http, model=model, messages=messages, tools=tools),
+        provider_routing = build_provider_routing(
+            provider=self.opts.provider,
+            provider_order=self.opts.provider_order,
+            providers_blocked=self.opts.providers_blocked,
         )
+        base_url = str(self._http.base_url)
+        discount_route = is_discount_route_url(
+            base_url,
+            min_discount_pct=self.opts.min_discount_pct,
+            routing_mode=self.opts.routing_mode,
+        )
+
+        async def _call() -> ChatCompletionResult:
+            assert self._http is not None
+            # Preserve compatibility when tests monkeypatch harness.complete_chat directly.
+            if complete_chat is not _ORIG_COMPLETE_CHAT:
+                raw_payload = await complete_chat(
+                    self._http, model=model, messages=messages, tools=tools,
+                )
+                return ChatCompletionResult(
+                    payload=raw_payload,
+                    request_id=extract_request_id(raw_payload),
+                    buyer_cost_micro=extract_buyer_cost_micro(raw_payload),
+                    provider_pin=extract_provider_pin(
+                        raw_payload, fallback_provider=self.opts.provider,
+                    ),
+                    model_id=str(raw_payload.get("model") or model),
+                )
+            return await complete_chat_with_meta(
+                self._http,
+                model=model,
+                messages=messages,
+                tools=tools,
+                provider_routing=provider_routing,
+                is_discount_route=discount_route,
+                fallback_provider=self.opts.provider,
+                max_retries=self.opts.max_retries,
+                retry_backoff_s=self.opts.retry_backoff_s,
+            )
+
+        task = asyncio.create_task(_call())
         self._inflight = task
         try:
             return await task

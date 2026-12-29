@@ -178,6 +178,10 @@ class CostSnapshot(BaseModel):
     cost_source: CostSource = CostSource.UNKNOWN
     billed_cost_usd: float | None = None
     console_cost_usd: float | None = None
+    buyer_cost_micro: int | None = None
+    routing_mode: str = "direct"
+    provider_pin: str | None = None
+    request_ids: tuple[str, ...] = ()
 
 
 class BilledCostReport(BaseModel):
@@ -222,6 +226,11 @@ class CostTracker:
         # Provider-truth totals. Never overwritten by the token-count estimate.
         self._billed_cost_usd: float | None = None
         self._console_cost_usd: float | None = None
+        self._openrouter_billed_locked = False
+        self._buyer_cost_micro: int | None = None
+        self._routing_mode = "direct"
+        self._provider_pin: str | None = None
+        self._request_ids: list[str] = []
 
     def record_generation_id(self, generation_id: str | None) -> None:
         """Remember a provider generation ID for billed-cost reconciliation.
@@ -293,9 +302,49 @@ class CostTracker:
         if count_call:
             self._num_calls += 1
 
+    def record_provenance(
+        self,
+        *,
+        request_id: str | None = None,
+        request_ids: list[str] | tuple[str, ...] | None = None,
+        buyer_cost_micro: int | None = None,
+        routing_mode: str | None = None,
+        provider_pin: str | None = None,
+    ) -> None:
+        """Record per-call routing and buyer-cost provenance (e.g. Surplus).
+
+        OpenRouter Activity/Analytics reconciliation via ``apply_billed()``
+        always takes precedence over ``buyer_cost_micro`` once applied.
+        """
+        if request_id:
+            self._request_ids.append(request_id)
+        if request_ids:
+            for rid in request_ids:
+                if rid and rid not in self._request_ids:
+                    self._request_ids.append(str(rid))
+        if buyer_cost_micro is not None:
+            self._buyer_cost_micro = (self._buyer_cost_micro or 0) + int(buyer_cost_micro)
+        if routing_mode:
+            self._routing_mode = str(routing_mode)
+        if provider_pin:
+            self._provider_pin = str(provider_pin)
+
     def apply_billed(self, billed_usd: float) -> None:
-        """Attach OpenRouter billed spend without touching the estimate."""
+        """Attach OpenRouter billed spend without touching the estimate.
+
+        Takes precedence over per-call ``buyer_cost_micro`` provenance.
+        """
         self._billed_cost_usd = float(billed_usd)
+        self._openrouter_billed_locked = True
+
+    def _effective_billed_usd(self) -> float | None:
+        if self._openrouter_billed_locked and self._billed_cost_usd is not None:
+            return round(self._billed_cost_usd, 6)
+        if self._billed_cost_usd is not None:
+            return round(self._billed_cost_usd, 6)
+        if self._buyer_cost_micro is not None:
+            return round(self._buyer_cost_micro / 1_000_000.0, 6)
+        return None
 
     def snapshot(self) -> CostSnapshot:
         """Current cumulative cost.
@@ -309,9 +358,7 @@ class CostTracker:
             self._total_prompt * self._prompt_price
             + (self._total_completion + self._total_reasoning) * self._completion_price
         )
-        billed = (
-            round(self._billed_cost_usd, 6) if self._billed_cost_usd is not None else None
-        )
+        billed = self._effective_billed_usd()
         console = (
             round(self._console_cost_usd, 6) if self._console_cost_usd is not None else None
         )
@@ -326,14 +373,21 @@ class CostTracker:
             prompt_price_per_token=self._prompt_price,
             completion_price_per_token=self._completion_price,
             pricing_source=self._pricing_source,
-            cost_source=self._resolve_cost_source(round(cost, 6)),
+            cost_source=self._resolve_cost_source(round(cost, 6), billed=billed),
             billed_cost_usd=billed,
             console_cost_usd=console,
+            buyer_cost_micro=self._buyer_cost_micro,
+            routing_mode=self._routing_mode,
+            provider_pin=self._provider_pin,
+            request_ids=tuple(self._request_ids),
         )
 
-    def _resolve_cost_source(self, estimated: float) -> CostSource:
+    def _resolve_cost_source(
+        self, estimated: float, *, billed: float | None = None,
+    ) -> CostSource:
         """Billed wins, then console, then a trustworthy estimate, else unknown."""
-        if self._billed_cost_usd is not None:
+        effective_billed = billed if billed is not None else self._effective_billed_usd()
+        if effective_billed is not None:
             return CostSource.BILLED
         if self._console_cost_usd is not None:
             return CostSource.CONSOLE

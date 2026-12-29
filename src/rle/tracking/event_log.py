@@ -29,6 +29,7 @@ class EventType(str, Enum):
     SSE_EVENT = "sse_event"
     ERROR = "error"
     PROVIDER_CALL = "provider_call"
+    SKIPPED_TICK = "skipped_tick"
 
 
 class Event(BaseModel):

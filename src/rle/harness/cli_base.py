@@ -191,10 +191,41 @@ def apply_turn_metering(tracker: CostTracker | None, turn: TurnResult) -> dict[s
     extras = turn.extras
     cost_usd = _extras_cost_usd(extras)
     gen_ids = _extras_generation_ids(extras)
+    raw_micro = extras.get("buyer_cost_micro")
+    buyer_cost_micro = (
+        int(raw_micro)
+        if isinstance(raw_micro, int) and not isinstance(raw_micro, bool)
+        else None
+    )
+    request_id = extras.get("request_id")
+    request_ids_raw = extras.get("request_ids")
+    request_ids: list[str] = []
+    if isinstance(request_ids_raw, (list, tuple)):
+        request_ids = [str(r) for r in request_ids_raw if r]
+    elif isinstance(request_id, str) and request_id:
+        request_ids = [request_id]
+    routing_mode = extras.get("routing_mode")
+    provider_pin = extras.get("provider_pin")
+    model_id = extras.get("model_id")
+
     has_tokens = bool(turn.prompt_tokens or turn.completion_tokens or turn.reasoning_tokens)
+    has_provenance = bool(
+        buyer_cost_micro is not None
+        or request_ids
+        or routing_mode
+        or provider_pin
+        or model_id
+    )
     if tracker is not None:
         for gen_id in gen_ids:
             tracker.record_generation_id(gen_id)
+        if has_provenance:
+            tracker.record_provenance(
+                request_ids=request_ids or None,
+                buyer_cost_micro=buyer_cost_micro,
+                routing_mode=str(routing_mode) if routing_mode else None,
+                provider_pin=str(provider_pin) if provider_pin else None,
+            )
         if cost_usd is not None:
             tracker.record_provider_cost(
                 cost_usd,
@@ -210,7 +241,7 @@ def apply_turn_metering(tracker: CostTracker | None, turn: TurnResult) -> dict[s
         estimated = tracker.estimate_call_cost(
             turn.prompt_tokens, turn.completion_tokens, turn.reasoning_tokens,
         )
-    if not (has_tokens or cost_usd is not None or gen_ids):
+    if not (has_tokens or cost_usd is not None or gen_ids or buyer_cost_micro is not None):
         return {}
     payload: dict[str, Any] = {
         "prompt_tokens": turn.prompt_tokens,
@@ -224,6 +255,17 @@ def apply_turn_metering(tracker: CostTracker | None, turn: TurnResult) -> dict[s
         payload["cost_usd"] = cost_usd
     if gen_ids:
         payload["generation_ids"] = gen_ids
+    if model_id:
+        payload["model_id"] = str(model_id)
+    if request_ids:
+        payload["request_id"] = request_ids[-1]
+        payload["request_ids"] = request_ids
+    if buyer_cost_micro is not None:
+        payload["buyer_cost_micro"] = buyer_cost_micro
+    if routing_mode:
+        payload["routing_mode"] = str(routing_mode)
+    if provider_pin:
+        payload["provider_pin"] = str(provider_pin)
     return payload
 
 
@@ -376,9 +418,12 @@ class HeadlessCliHarness(BaseHarness, ABC):
         latency_ms = round((_time.monotonic() - t0) * 1000, 1)
 
         step = await session.ledger.drain_and_finish()
+        if status == "success" and turn.extras.get("skipped_tick"):
+            status = "skipped_tick"
+
         if status == "success":
             self.parse_successes += 1
-        else:
+        elif status != "skipped_tick":
             self.parse_failures += 1
 
         n_actions = len(step.plan.actions)
@@ -387,11 +432,23 @@ class HeadlessCliHarness(BaseHarness, ABC):
             "num_actions": n_actions, "summary": step.plan.summary,
             "latency_ms": latency_ms,
         })
-        self.ctx.emit(
-            EventType.DELIBERATION if status == "success" else EventType.ERROR, tick,
-            agent=self.name, latency_ms=latency_ms, num_actions=n_actions,
-            summary=step.plan.summary, error_type=None if status == "success" else status,
-        )
+        if status == "skipped_tick":
+            self.ctx.emit(
+                EventType.SKIPPED_TICK, tick,
+                agent=self.name,
+                latency_ms=latency_ms,
+                reason=turn.extras.get("skip_reason"),
+                routing_mode=turn.extras.get("routing_mode"),
+                min_discount_pct=turn.extras.get("min_discount_pct"),
+                provider_pin=turn.extras.get("provider_pin"),
+                model_id=turn.extras.get("model_id"),
+            )
+        else:
+            self.ctx.emit(
+                EventType.DELIBERATION if status == "success" else EventType.ERROR, tick,
+                agent=self.name, latency_ms=latency_ms, num_actions=n_actions,
+                summary=step.plan.summary, error_type=None if status == "success" else status,
+            )
         metering = apply_turn_metering(self.ctx.cost_tracker, turn)
         if metering:
             self.ctx.emit(EventType.PROVIDER_CALL, tick, agent=self.name, **metering)
