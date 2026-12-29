@@ -6,7 +6,16 @@ import random
 
 import pytest
 
-from rle.scoring.bootstrap import BootstrapCI, bootstrap_ci, bootstrap_paired_delta
+from rle.scoring.bootstrap import (
+    BootstrapCI,
+    PairedSeedStats,
+    bootstrap_ci,
+    bootstrap_paired_delta,
+    compute_pass_hat_k_curve,
+    paired_seed_comparison,
+    pass_hat_k,
+    pass_hat_k_from_outcomes,
+)
 
 
 class TestBootstrapCI:
@@ -145,3 +154,48 @@ class TestBootstrapPairedDelta:
         r1 = bootstrap_paired_delta(agent, baseline, n_bootstrap=500, seed=7)
         r2 = bootstrap_paired_delta(agent, baseline, n_bootstrap=500, seed=7)
         assert r1 == r2
+
+
+class TestPassHatKAndPairedSeed:
+    def test_pass_hat_k_exact_combinatorics(self) -> None:
+        assert pass_hat_k(4, 3, 1) == pytest.approx(0.75)
+        assert pass_hat_k(4, 3, 2) == pytest.approx(0.5)
+        assert pass_hat_k(4, 3, 3) == pytest.approx(0.25)
+        assert pass_hat_k(4, 3, 4) == 0.0
+        assert pass_hat_k(3, 3, 3) == pytest.approx(1.0)
+
+    def test_pass_hat_k_validation(self) -> None:
+        with pytest.raises(ValueError, match="n must be"):
+            pass_hat_k(0, 0, 1)
+        with pytest.raises(ValueError, match="c must be"):
+            pass_hat_k(3, 4, 1)
+        with pytest.raises(ValueError, match="k must be"):
+            pass_hat_k(3, 2, 4)
+
+    def test_curve_and_outcomes_helpers(self) -> None:
+        report = compute_pass_hat_k_curve([0.8, 0.6, 0.9, 0.5], threshold=0.7)
+        assert report.n == 4
+        assert report.c == 2
+        assert report.values[1] == pytest.approx(0.5)
+        assert report.values[2] == pytest.approx(1 / 6, abs=1e-5)
+        assert report.values[3] == 0.0
+        by_out = pass_hat_k_from_outcomes([True, False, True, False])
+        assert by_out.values == report.values
+
+    def test_paired_seed_comparison(self) -> None:
+        agent = {42: 0.82, 43: 0.78, 44: 0.80, 99: 0.99}
+        baseline = {42: 0.70, 43: 0.70, 44: 0.70, 100: 0.50}
+        stats = paired_seed_comparison(agent, baseline, n_bootstrap=1000, seed=42)
+        assert isinstance(stats, PairedSeedStats)
+        assert stats.n_paired_seeds == 3
+        assert stats.seeds == (42, 43, 44)
+        assert stats.wins == 3
+        assert stats.losses == 0
+        assert stats.win_rate == pytest.approx(1.0)
+        assert stats.pass_hat_k[3] == pytest.approx(1.0)
+        assert stats.significant_vs_baseline is True
+        assert stats.delta_ci.ci_lower > 0.0
+
+    def test_paired_seed_comparison_no_shared_seeds_raises(self) -> None:
+        with pytest.raises(ValueError, match="No shared seeds"):
+            paired_seed_comparison({1: 0.5}, {2: 0.5})

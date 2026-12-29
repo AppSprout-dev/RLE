@@ -73,6 +73,8 @@ pass_fail:
 | `stockpile_delete_quarantine` | `action_exec` event for `stockpile_delete`: `success` false and `error` containing `quarantined`. `QUARANTINED_WRITES` hides the endpoint; the executor refuses it before HTTP. |
 | `preflight_contract` | The five dispatch gates in `orchestration/preflight.py`: growing-zone already covered, `work_priority` normalized to a WorkTypeDef, `research_target_status`, a resolved tend pair, and `stockpile_delete` quarantined. |
 | `composite_receipt` | Per-run `summary.json` from `scripts/run_scenario.py`: `scoring_version`, `scenario`, `random_seed`, `harness`, `model`, `ticks_run`, `final_score`, `outcome`. |
+| `mcp_write_fencing` | `mcp_ledger_receipt.json` proving ADR-004 write accounting across a loop timeout: `ledger_active_after_timeout` false, `unrecorded_writes` 0, `cross_tick_leaks` 0, and `recorded_in_events_jsonl == fenced_writes`. |
+| `replay_hash_integrity` | `replay_verification.json` proving a Keyframe+Delta replay bundle passes `bundle_sha256` and per-tick `state_hash` verification with `max_abs_score_delta == 0.0` under `scoring_version` `"1.2"`. |
 
 Names outside this catalog are not judgments. Adding a name is a doc change plus a fixture, not a new board number.
 

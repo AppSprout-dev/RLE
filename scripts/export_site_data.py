@@ -17,12 +17,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from rle.tracking.cost_tracker import is_pareto_cost_source
+from rle.tracking.metadata import SCORING_VERSION
 
 # Display name / family / family swatch per model slug, mirroring the palette
 # in AppSprout-Site client/src/rle/data.ts. Unknown slugs fall back to a
@@ -121,6 +123,13 @@ def build_model(row: dict) -> dict:
             display_cost = row.get("est_cost_usd")
     if not eligible:
         display_cost = None
+    routing_mode = str(row.get("routing_mode") or "direct")
+    pareto_tier: str | None = None
+    if eligible and display_cost is not None:
+        if row.get("pareto_direct"):
+            pareto_tier = "direct"
+        elif row.get("pareto_routed"):
+            pareto_tier = "routed"
     return {
         "slug": slug,
         "key": row["name"],
@@ -140,7 +149,42 @@ def build_model(row: dict) -> dict:
         "costEstimated": source == "estimated",
         "costSource": source,
         "paretoEligible": eligible and display_cost is not None,
+        "routingMode": routing_mode,
+        "passHatK": dict(row.get("pass_hat_k") or {}),
+        "pairedWinRate": row.get("paired_win_rate"),
+        "pairedDeltaCi": row.get("paired_delta_ci"),
+        "paretoTier": pareto_tier,
     }
+
+
+def _load_or_build_manifest(spread_dir: Path, board: dict, args: argparse.Namespace) -> dict:
+    manifest_path = spread_dir / "manifest.json"
+    if manifest_path.is_file():
+        return dict(json.loads(manifest_path.read_text(encoding="utf-8")))
+    rows = board.get("rows", [])
+    routing_modes = sorted({str(r.get("routing_mode") or "direct") for r in rows})
+    routing_mode = routing_modes[0] if len(routing_modes) == 1 else "mixed"
+    seeds = sorted({
+        int(s) for r in rows for s in r.get("seeds", [args.seed]) if isinstance(s, int)
+    }) or [args.seed]
+    body: dict[str, object] = {
+        "schema_version": 1,
+        "spread_id": spread_dir.name,
+        "scenario": args.scenario,
+        "scenario_sha256": None,
+        "save_name": None,
+        "save_sha256": None,
+        "scoring_version": SCORING_VERSION,
+        "git_commit": "",
+        "harness_versions": {},
+        "seeds": seeds,
+        "routing_mode": routing_mode,
+        "routing_modes": routing_modes,
+        "n_cells": len(rows),
+    }
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    body["manifest_sha256"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return body
 
 
 def build_meta(board: dict, rows: list[dict], args: argparse.Namespace) -> dict:
@@ -212,7 +256,9 @@ def emit_ts(meta: dict, models: list[dict], spread_dir: Path) -> str:
             f"    costUsd: {fmt(m['costUsd'], 2) if m['costUsd'] is not None else 'null'},"
             f" costEstimated: {'true' if m['costEstimated'] else 'false'},"
             f" costSource: \"{m['costSource']}\","
-            f" paretoEligible: {'true' if m['paretoEligible'] else 'false'},",
+            f" paretoEligible: {'true' if m['paretoEligible'] else 'false'},"
+            f" routingMode: \"{m['routingMode']}\","
+            f" paretoTier: {json.dumps(m['paretoTier'])},",
             "  },",
         ]
     lines += ["];", ""]
@@ -236,6 +282,7 @@ def main() -> None:
     board = json.loads((args.spread_dir / "leaderboard.json").read_text(encoding="utf-8"))
     models = [build_model(r) for r in board["rows"]]
     meta = build_meta(board, models, args)
+    manifest = _load_or_build_manifest(args.spread_dir, board, args)
 
     out = args.out or (args.spread_dir / "site")
     out.mkdir(parents=True, exist_ok=True)
@@ -243,16 +290,25 @@ def main() -> None:
     ts_path = out / "data.fragment.ts"
     ts_path.write_text(emit_ts(meta, models, args.spread_dir), encoding="utf-8")
 
+    manifest_out = out / "manifest.json"
+    manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
     json_path = out / "site_data.json"
     json_path.write_text(
         json.dumps(
-            {"meta": meta, "models": models, "costBackfill": PACK_COST_BACKFILL},
+            {
+                "meta": meta,
+                "manifest": manifest,
+                "models": models,
+                "costBackfill": PACK_COST_BACKFILL,
+            },
             indent=2,
         ) + "\n",
         encoding="utf-8")
 
     print(f"Wrote {ts_path}")
     print(f"Wrote {json_path}")
+    print(f"Wrote {manifest_out}")
     print(f"{len(models)} models | total metered spend ${meta['totalSpendUsd']:.2f} "
           f"| date {meta['date']}")
 

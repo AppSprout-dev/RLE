@@ -23,6 +23,8 @@ JUDGMENT_NAMES: frozenset[str] = frozenset({
     "stockpile_delete_quarantine",
     "preflight_contract",
     "composite_receipt",
+    "mcp_write_fencing",
+    "replay_hash_integrity",
 })
 
 _COT_KEYS: frozenset[str] = frozenset({"reasoning_trace", "reasoning_traces"})

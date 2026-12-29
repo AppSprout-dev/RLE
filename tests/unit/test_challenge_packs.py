@@ -22,6 +22,8 @@ PACK_IDS = (
     "ensure_live_save",
     "preflight_contract",
     "composite_receipt",
+    "mcp_write_fencing",
+    "replay_hash_integrity",
 )
 
 
@@ -56,6 +58,22 @@ def test_expected_names_cover_the_catalog_shapes() -> None:
         "preflight_contract",
     )
     assert packs["composite_receipt"].expected == ("composite_receipt",)
+    assert packs["mcp_write_fencing"].expected == ("mcp_write_fencing",)
+    assert packs["replay_hash_integrity"].expected == ("replay_hash_integrity",)
+
+
+def test_new_packs_reject_injected_reasoning_trace() -> None:
+    for pack_id, filename in (
+        ("mcp_write_fencing", "mcp_ledger_receipt.json"),
+        ("replay_hash_integrity", "replay_verification.json"),
+    ):
+        pack = load_pack(PACK_ROOT / pack_id)
+        payload = json.loads(
+            (PACK_ROOT / pack_id / "receipts" / "pass" / filename).read_text(encoding="utf-8"),
+        )
+        payload["reasoning_trace"] = "chain of thought is never proof"
+        reasons = judge(pack.predicates[0], payload)
+        assert any("reasoning_trace" in reason for reason in reasons)
 
 
 @pytest.mark.parametrize("pack_id", PACK_IDS)

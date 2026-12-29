@@ -10,6 +10,7 @@ os.environ, so the token must be passed explicitly.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,31 @@ DEFAULT_REPO_ID = "AppSprout/rle-benchmarks"
 # Spread run dirs mix text artifacts with capture leftovers; only the
 # analysis-grade text formats belong on the Hub.
 SPREAD_ALLOW_PATTERNS = ["**/*.json", "**/*.jsonl", "**/*.csv", "**/*.md", "**/*.ts"]
+
+
+class ExistingSpreadError(RuntimeError):
+    """Raised when a spread upload would overwrite an existing historical spread."""
+
+
+def validate_additive_spread_target(date: str, existing_files: Iterable[str]) -> str:
+    """Validate that ``runs/spread-<date>/`` does not already exist in the repo.
+
+    Fails closed on empty/path-traversal dates and refuses any upload whose
+    target prefix already has files on the Hub so historical spreads (such as
+    ``runs/spread-2026-06-11``) are never overwritten or deleted.
+    """
+    cleaned = date.strip()
+    if not cleaned or ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError(f"Invalid spread date identifier: {date!r}")
+    prefix = f"runs/spread-{cleaned}"
+    prefix_slash = f"{prefix}/"
+    for entry in existing_files:
+        norm = str(entry).replace("\\", "/").lstrip("/")
+        if norm == prefix or norm.startswith(prefix_slash):
+            raise ExistingSpreadError(
+                f"Refusing non-additive spread upload: {prefix!r} already exists in dataset repo.",
+            )
+    return prefix
 
 _CARD_HEADER = """---
 license: mit
@@ -177,15 +203,35 @@ class HFLogger:
         except Exception:
             logger.warning("HuggingFace card push failed", exc_info=True)
 
+    def assert_spread_additive(self, date: str) -> str:
+        """Verify ``runs/spread-<date>/`` does not exist remotely before uploading."""
+        if not self._api:
+            return validate_additive_spread_target(date, ())
+        try:
+            existing = self._api.list_repo_files(
+                repo_id=self._repo_id,
+                repo_type="dataset",
+            )
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 404 or "404" in str(exc) or "Not Found" in str(exc):
+                existing = []
+            else:
+                raise ExistingSpreadError(
+                    f"Cannot verify additive spread safety for {self._repo_id}: {exc}",
+                ) from exc
+        return validate_additive_spread_target(date, existing)
+
     def push_spread(self, spread_dir: Path, date: str) -> None:
-        """Upload a spread run dir to runs/spread-<date>/ (text artifacts only)."""
+        """Upload a spread run dir to runs/spread-<date>/ (strictly additive)."""
         if not self._api:
             return
+        target = self.assert_spread_additive(date)
         try:
             self._ensure_repo()
             self._api.upload_folder(
                 folder_path=str(spread_dir),
-                path_in_repo=f"runs/spread-{date}",
+                path_in_repo=target,
                 repo_id=self._repo_id,
                 repo_type="dataset",
                 allow_patterns=SPREAD_ALLOW_PATTERNS,

@@ -196,3 +196,23 @@ class TestHarnessKeys:
         run["cost_snapshot"] = run.pop("cost")
         run["cost_snapshot"]["estimated_cost_usd"] = 3.5
         assert Leaderboard().from_history([run])[0].total_cost_usd == 3.5
+
+    def test_routing_mode_splits_rows_and_pareto_tiers(self) -> None:
+        history = [
+            {
+                **_history_entry("deepseek/v4", [_scenario("S1", 0.82)], cost_usd=1.0),
+                "harness": "raw-openrouter",
+                "routing_mode": "direct",
+            },
+            {
+                **_history_entry("deepseek/v4", [_scenario("S1", 0.85)], cost_usd=0.4),
+                "harness": "raw-openrouter",
+                "routing_mode": "surplus",
+            },
+        ]
+        lb = Leaderboard()
+        entries = lb.from_history(history)
+        assert len(entries) == 2
+        tiers = lb.pareto_by_routing_mode(entries)
+        assert [e.routing_mode for e in tiers["direct"]] == ["direct"]
+        assert [e.routing_mode for e in tiers["routed"]] == ["surplus"]
