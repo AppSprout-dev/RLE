@@ -35,10 +35,13 @@ def build_server(session: McpSession) -> MCPServer:
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
 
     @server.tool(
-        description="Scenario goals, colony state, MAP_SUMMARY and action catalog for this turn.",
+        description=(
+            "Scenario goals, colony state, MAP_SUMMARY and action catalog for this turn. "
+            "Pass full=true to recover the complete state even in delta brief mode."
+        ),
     )
-    def get_brief() -> str:
-        return session.brief_text()
+    def get_brief(full: bool = False) -> str:
+        return session.brief_text(full=full)
 
     @server.tool(
         description="Current colony state as JSON (same data as get_brief, machine-readable).",

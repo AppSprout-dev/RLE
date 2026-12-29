@@ -1,0 +1,11 @@
+{
+  "format_version": "1.0",
+  "scoring_version": "1.2",
+  "tick_count": 10,
+  "keyframe_count": 2,
+  "delta_count": 8,
+  "all_state_hashes_verified": true,
+  "bundle_sha256_verified": true,
+  "max_abs_score_delta": 0.0,
+  "exact_match": true
+}

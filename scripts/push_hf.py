@@ -34,6 +34,11 @@ def _matching_files(folder: Path) -> list[Path]:
     )
 
 
+def ensure_additive_spread_upload(hf: HFLogger, date: str) -> str:
+    """Fail closed before any remote write if ``runs/spread-<date>`` already exists."""
+    return hf.assert_spread_additive(date)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spread-dir", type=Path, required=True,
@@ -80,6 +85,7 @@ def main() -> None:
     if not hf.enabled:
         raise SystemExit("HuggingFace auth failed — check HF_TOKEN.")
 
+    ensure_additive_spread_upload(hf, args.date)
     hf.push_card(card)
     hf.push_results(
         history_path=args.history if args.history.exists() else None,

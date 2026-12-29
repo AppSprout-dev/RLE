@@ -12,6 +12,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from rle.cli_run import (
+    add_eval_run_args,
+    apply_brief_mode,
+    make_replay_recorder,
+    persist_replay_bundle,
+    replay_output_path,
+)
 from rle.config import RLEConfig
 from rle.docker import DockerGameServer
 from rle.harness import (
@@ -132,6 +139,10 @@ async def _run_scenario(  # noqa: PLR0913
     event_log: EventLog | None = None,
     cost_tracker: CostTracker | None = None,
     weave_module: object | None = None,
+    replay_bundle: Path | None = None,
+    seed: int | None = None,
+    replay_run_id: int = 0,
+    replay_multi: bool = False,
 ) -> dict[str, Any]:
     ctx = HarnessContext(
         config=config,
@@ -155,6 +166,17 @@ async def _run_scenario(  # noqa: PLR0913
     recorder = TimeSeriesRecorder()
     evaluator = ScenarioEvaluator(scenario)
     events_before = len(event_log.events) if event_log else 0
+    routing_mode = str(harness_options.get("routing_mode") or "direct")
+    replay_recorder = None
+    if replay_bundle is not None:
+        replay_recorder = make_replay_recorder(
+            scenario=scenario,
+            harness=harness.name,
+            model=config.model,
+            seed=seed,
+            routing_mode=routing_mode,
+            initial_wealth=8000.0,
+        )
 
     loop = RLEGameLoop(
         config, client,
@@ -170,11 +192,24 @@ async def _run_scenario(  # noqa: PLR0913
         harness=harness,
         harness_context=ctx,
         scenario=scenario,
+        replay_recorder=replay_recorder,
     )
     max_ticks = max_ticks_override or scenario.max_ticks
     t0 = time.monotonic()
     await loop.run(max_ticks=max_ticks)
     elapsed = time.monotonic() - t0
+    if replay_recorder is not None and replay_bundle is not None:
+        slug = scenario.name.lower().replace(" ", "_")
+        persist_replay_bundle(
+            replay_recorder,
+            replay_output_path(
+                replay_bundle,
+                harness=harness.name,
+                scenario_slug=slug,
+                run_id=replay_run_id,
+                multi=replay_multi,
+            ),
+        )
 
     final_score = 0.0
     if recorder.snapshots:
@@ -415,9 +450,16 @@ async def main(args: argparse.Namespace) -> None:  # noqa: PLR0912, PLR0915
     num_runs = getattr(args, "runs", 1) or 1
 
     harness_names = selected_harnesses(args, config)
-    harness_option_sets = {
-        name: harness_options_for(name, args, config) for name in harness_names
-    }
+    try:
+        harness_option_sets = {
+            name: apply_brief_mode(
+                name, harness_options_for(name, args, config), args.brief_mode,
+            )
+            for name in harness_names
+        }
+    except HarnessOptionsError as exc:
+        exit_with_harness_error(exc)
+        return
 
     if args.ablation:
         if harness_names != ["felix"]:
@@ -527,6 +569,14 @@ async def main(args: argparse.Namespace) -> None:  # noqa: PLR0912, PLR0915
                             f"\nRunning: {scenario.name} ({scenario.difficulty}) "
                             f"[{harness_name}]{run_label}...",
                         )
+                        replay_dest = (
+                            Path(args.replay_bundle) if args.replay_bundle else None
+                        )
+                        replay_multi = (
+                            len(harness_names) > 1
+                            or len(scenarios) > 1
+                            or num_runs > 1
+                        )
                         try:
                             result = await _run_scenario(
                                 scenario, config, client, harness_name, harness_options,
@@ -537,6 +587,10 @@ async def main(args: argparse.Namespace) -> None:  # noqa: PLR0912, PLR0915
                                 event_log=event_log,
                                 cost_tracker=cost_tracker,
                                 weave_module=wandb_logger.weave,
+                                replay_bundle=replay_dest,
+                                seed=args.seed,
+                                replay_run_id=run_id,
+                                replay_multi=replay_multi,
                             )
                         except RunError as exc:
                             exit_with_harness_error(exc)
@@ -748,4 +802,5 @@ if __name__ == "__main__":
         help="Override completion token price (USD per million tokens).",
     )
     parser.add_argument("--log-level", default="WARNING", help="Logging level")
+    add_eval_run_args(parser)
     asyncio.run(main(parser.parse_args()))

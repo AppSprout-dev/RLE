@@ -1,0 +1,29 @@
+schema_version: 1
+id: mcp_write_fencing
+scenario: Crashlanded Survival
+seed: 42
+tick_budget: 10
+mode: fixture
+harness: fixture
+model: fixture
+scoring_version: "1.2"
+expected:
+  - mcp_write_fencing
+pass_fail:
+  - judgment: mcp_write_fencing
+    receipt: mcp_ledger_receipt.json
+    match: object
+    all:
+      - path: ledger_active_after_timeout
+        eq: false
+      - path: unrecorded_writes
+        eq: 0
+      - path: cross_tick_leaks
+        eq: 0
+      - path: fenced_writes
+        gte: 1
+      - path: recorded_in_events_jsonl
+        eq_path: fenced_writes
+    absent:
+      - reasoning_trace
+      - reasoning_traces

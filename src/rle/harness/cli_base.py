@@ -22,7 +22,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, ConfigDict, Field
 
 from rle.config import RLEConfig
-from rle.harness.brief import ScenarioBrief, build_brief
+from rle.harness.brief import BriefMode, ScenarioBrief, build_brief
 from rle.harness.protocol import BaseHarness, HarnessContext, HarnessStepError, StepResult
 from rle.mcp.host import McpHost
 from rle.mcp.ledger import TickLedger
@@ -73,6 +73,18 @@ class HeadlessCliOptions(BaseModel):
     extra_instructions: str = Field(
         default="",
         description="Appended to every turn prompt (harness-side prompt engineering).",
+    )
+    brief_mode: BriefMode = Field(
+        default="full",
+        description=(
+            "Observation compression mode: 'full' sends the complete ScenarioBrief "
+            "every tick; 'delta' sends full keyframes and compact state diffs between them."
+        ),
+    )
+    brief_keyframe_interval: int = Field(
+        default=10,
+        ge=1,
+        description="Ticks between full keyframe briefs when brief_mode='delta'.",
     )
     mcp_container_reachable: bool | None = Field(
         default=None,
@@ -179,10 +191,41 @@ def apply_turn_metering(tracker: CostTracker | None, turn: TurnResult) -> dict[s
     extras = turn.extras
     cost_usd = _extras_cost_usd(extras)
     gen_ids = _extras_generation_ids(extras)
+    raw_micro = extras.get("buyer_cost_micro")
+    buyer_cost_micro = (
+        int(raw_micro)
+        if isinstance(raw_micro, int) and not isinstance(raw_micro, bool)
+        else None
+    )
+    request_id = extras.get("request_id")
+    request_ids_raw = extras.get("request_ids")
+    request_ids: list[str] = []
+    if isinstance(request_ids_raw, (list, tuple)):
+        request_ids = [str(r) for r in request_ids_raw if r]
+    elif isinstance(request_id, str) and request_id:
+        request_ids = [request_id]
+    routing_mode = extras.get("routing_mode")
+    provider_pin = extras.get("provider_pin")
+    model_id = extras.get("model_id")
+
     has_tokens = bool(turn.prompt_tokens or turn.completion_tokens or turn.reasoning_tokens)
+    has_provenance = bool(
+        buyer_cost_micro is not None
+        or request_ids
+        or routing_mode
+        or provider_pin
+        or model_id
+    )
     if tracker is not None:
         for gen_id in gen_ids:
             tracker.record_generation_id(gen_id)
+        if has_provenance:
+            tracker.record_provenance(
+                request_ids=request_ids or None,
+                buyer_cost_micro=buyer_cost_micro,
+                routing_mode=str(routing_mode) if routing_mode else None,
+                provider_pin=str(provider_pin) if provider_pin else None,
+            )
         if cost_usd is not None:
             tracker.record_provider_cost(
                 cost_usd,
@@ -198,7 +241,7 @@ def apply_turn_metering(tracker: CostTracker | None, turn: TurnResult) -> dict[s
         estimated = tracker.estimate_call_cost(
             turn.prompt_tokens, turn.completion_tokens, turn.reasoning_tokens,
         )
-    if not (has_tokens or cost_usd is not None or gen_ids):
+    if not (has_tokens or cost_usd is not None or gen_ids or buyer_cost_micro is not None):
         return {}
     payload: dict[str, Any] = {
         "prompt_tokens": turn.prompt_tokens,
@@ -212,6 +255,17 @@ def apply_turn_metering(tracker: CostTracker | None, turn: TurnResult) -> dict[s
         payload["cost_usd"] = cost_usd
     if gen_ids:
         payload["generation_ids"] = gen_ids
+    if model_id:
+        payload["model_id"] = str(model_id)
+    if request_ids:
+        payload["request_id"] = request_ids[-1]
+        payload["request_ids"] = request_ids
+    if buyer_cost_micro is not None:
+        payload["buyer_cost_micro"] = buyer_cost_micro
+    if routing_mode:
+        payload["routing_mode"] = str(routing_mode)
+    if provider_pin:
+        payload["provider_pin"] = str(provider_pin)
     return payload
 
 
@@ -225,6 +279,7 @@ class HeadlessCliHarness(BaseHarness, ABC):
         self._host: McpHost | None = None
         self._agent_mcp_url: str | None = None
         self._agent_started = False
+        self._prev_brief: ScenarioBrief | None = None
 
     # ------------------------------------------------------------------
     # Tool-specific hooks
@@ -274,6 +329,7 @@ class HeadlessCliHarness(BaseHarness, ABC):
         self._session = McpSession(
             client=ctx.client, executor=ActionExecutor(ctx.client), ledger=ledger, emit=ctx.emit,
         )
+        self._prev_brief = None
         listen = self.options.mcp_listen(ctx.config)
         self._host = McpHost(build_server(self._session), listen)
         bind_url = await self._host.start()
@@ -325,8 +381,16 @@ class HeadlessCliHarness(BaseHarness, ABC):
     ) -> StepResult:
         session = self.session
         brief = build_brief(
-            state, tick=tick, macro_time=macro_time, scenario=self.ctx.scenario, events=events,
+            state,
+            tick=tick,
+            macro_time=macro_time,
+            scenario=self.ctx.scenario,
+            events=events,
+            brief_mode=self.options.brief_mode,
+            prev_brief=self._prev_brief,
+            keyframe_interval=self.options.brief_keyframe_interval,
         )
+        self._prev_brief = brief
         session.begin_tick(tick, state, brief)
         prompt = self.render_prompt(brief)
 
@@ -342,16 +406,24 @@ class HeadlessCliHarness(BaseHarness, ABC):
             logger.warning("%s turn timed out after %.0fs (tick %d)",
                            self.name, self.options.turn_timeout_s, tick)
             await self.abort_turn()
+        except asyncio.CancelledError:
+            # Synchronously fence out new MCP writes before unwinding so no
+            # late write enters while the loop drains via on_step_timeout().
+            session.ledger.begin_closing()
+            raise
         except HarnessStepError as exc:
             status = "agent_error"
             logger.warning("%s agent error (tick %d): %s", self.name, tick, exc)
             turn = TurnResult(text=str(exc))
         latency_ms = round((_time.monotonic() - t0) * 1000, 1)
 
-        step = session.ledger.finish()
+        step = await session.ledger.drain_and_finish()
+        if status == "success" and turn.extras.get("skipped_tick"):
+            status = "skipped_tick"
+
         if status == "success":
             self.parse_successes += 1
-        else:
+        elif status != "skipped_tick":
             self.parse_failures += 1
 
         n_actions = len(step.plan.actions)
@@ -360,11 +432,23 @@ class HeadlessCliHarness(BaseHarness, ABC):
             "num_actions": n_actions, "summary": step.plan.summary,
             "latency_ms": latency_ms,
         })
-        self.ctx.emit(
-            EventType.DELIBERATION if status == "success" else EventType.ERROR, tick,
-            agent=self.name, latency_ms=latency_ms, num_actions=n_actions,
-            summary=step.plan.summary, error_type=None if status == "success" else status,
-        )
+        if status == "skipped_tick":
+            self.ctx.emit(
+                EventType.SKIPPED_TICK, tick,
+                agent=self.name,
+                latency_ms=latency_ms,
+                reason=turn.extras.get("skip_reason"),
+                routing_mode=turn.extras.get("routing_mode"),
+                min_discount_pct=turn.extras.get("min_discount_pct"),
+                provider_pin=turn.extras.get("provider_pin"),
+                model_id=turn.extras.get("model_id"),
+            )
+        else:
+            self.ctx.emit(
+                EventType.DELIBERATION if status == "success" else EventType.ERROR, tick,
+                agent=self.name, latency_ms=latency_ms, num_actions=n_actions,
+                summary=step.plan.summary, error_type=None if status == "success" else status,
+            )
         metering = apply_turn_metering(self.ctx.cost_tracker, turn)
         if metering:
             self.ctx.emit(EventType.PROVIDER_CALL, tick, agent=self.name, **metering)
@@ -372,6 +456,42 @@ class HeadlessCliHarness(BaseHarness, ABC):
         extras = {**step.extras, "status": status, "latency_ms": latency_ms, **turn.extras}
         return StepResult(
             plan=step.plan, execution=step.execution, proposals=step.proposals, extras=extras,
+        )
+
+    async def on_step_timeout(self, state: GameState, tick: int) -> StepResult | None:
+        """Fence, abort, drain, and close the active MCP ledger on loop timeout."""
+        if self._session is None:
+            return None
+        ledger = self._session.ledger
+        ledger.begin_closing()
+        try:
+            await self.abort_turn()
+        except Exception:
+            logger.debug("abort_turn failed during loop timeout", exc_info=True)
+        step = await ledger.drain_and_finish()
+        self.parse_failures += 1
+        n_actions = len(step.plan.actions)
+        self.deliberation_log.append({
+            "tick": tick,
+            "agent": self.name,
+            "status": "loop_timeout",
+            "num_actions": n_actions,
+            "summary": step.plan.summary,
+            "latency_ms": 0.0,
+        })
+        self.ctx.emit(
+            EventType.ERROR,
+            tick,
+            agent=self.name,
+            num_actions=n_actions,
+            summary=step.plan.summary,
+            error_type="loop_timeout",
+        )
+        return StepResult(
+            plan=step.plan,
+            execution=step.execution,
+            proposals=step.proposals,
+            extras={**step.extras, "status": "loop_timeout"},
         )
 
     async def _run_turn(self, prompt: str, ledger: TickLedger) -> TurnResult:

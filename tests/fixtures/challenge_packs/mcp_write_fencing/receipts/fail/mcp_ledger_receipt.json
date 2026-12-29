@@ -1,0 +1,10 @@
+{
+  "tick": 0,
+  "tick_epoch": 1,
+  "status": "loop_timeout",
+  "ledger_active_after_timeout": true,
+  "fenced_writes": 2,
+  "recorded_in_events_jsonl": 1,
+  "unrecorded_writes": 1,
+  "cross_tick_leaks": 1
+}

@@ -9,7 +9,7 @@ from typing import Any, cast
 from rle.agents.actions import Action, ActionOutcome, ActionPlan, resolve_endpoint
 from rle.harness.brief import ScenarioBrief, action_catalog
 from rle.mcp.ledger import TickLedger
-from rle.orchestration.action_executor import NEEDS_PAWN, ActionExecutor
+from rle.orchestration.action_executor import ActionExecutor
 from rle.rimapi.api_catalog import READ_CATALOG
 from rle.rimapi.client import RimAPIClient
 from rle.rimapi.schemas import GameState
@@ -49,62 +49,61 @@ class McpSession:
         target_colonist_id: str | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
-        """Execute one write immediately, record it, and return the outcome."""
-        self.ledger.require_active()
-        endpoint = resolve_endpoint(action_type)
-        if endpoint == "tend" and not target_colonist_id:
-            target_colonist_id = str(
-                (parameters or {}).get("patient_pawn_id")
-                or (parameters or {}).get("patient_id")
-                or ""
-            ) or None
-        action = Action(
-            action_type=action_type,
-            target_colonist_id=target_colonist_id,
-            parameters=dict(parameters or {}),
-            reason=reason,
-        )
-        if endpoint == "no_action":
-            self.ledger.record(action, None)
-            return {"ok": True, "action_type": action_type, "note": "no-op recorded"}
-        outcome: ActionOutcome
-        if endpoint in NEEDS_PAWN and not target_colonist_id:
-            # The executor would silently skip this; tell the agent instead.
-            outcome = ActionOutcome(
-                action_type=action_type, endpoint=endpoint, target_colonist_id=None,
-                success=False, error="target_colonist_id is required for this action",
-                parameters=action.parameters,
+        """Execute one write immediately, record it under its tick epoch, and return outcome."""
+        async with self.ledger.write_slot() as epoch:
+            endpoint = resolve_endpoint(action_type)
+            if endpoint == "tend" and not target_colonist_id:
+                target_colonist_id = str(
+                    (parameters or {}).get("patient_pawn_id")
+                    or (parameters or {}).get("patient_id")
+                    or ""
+                ) or None
+            action = Action(
+                action_type=action_type,
+                target_colonist_id=target_colonist_id,
+                parameters=dict(parameters or {}),
+                reason=reason,
             )
-            self.ledger.record(action, outcome)
-            return {"ok": False, "action_type": action_type, "endpoint": endpoint,
-                    "error": outcome.error}
-        result = await self.executor.execute(
-            ActionPlan(role=self.ledger.harness_name, tick=self.ledger.game_tick, actions=[action]),
-            state=self.state,
-        )
-        if result.outcomes:
-            outcome = result.outcomes[0]
-        else:
-            # The executor skipped it (unknown endpoint).
-            outcome = ActionOutcome(
-                action_type=action_type, endpoint=endpoint,
-                target_colonist_id=target_colonist_id, success=False,
-                error="skipped by executor (unknown action)",
-                parameters=action.parameters,
+            if endpoint == "no_action":
+                self.ledger.record_for_epoch(epoch, action, None)
+                return {"ok": True, "action_type": action_type, "note": "no-op recorded"}
+            result = await self.executor.execute(
+                ActionPlan(
+                    role=self.ledger.harness_name,
+                    tick=self.ledger.game_tick,
+                    actions=[action],
+                ),
+                state=self.state,
             )
-        self.ledger.record(action, outcome)
-        self.emit(
-            EventType.ACTION_EXEC, self.ledger.tick,
-            action_type=outcome.action_type, target=outcome.target_colonist_id,
-            success=outcome.success, error=outcome.error, parameters=outcome.parameters,
-            via="mcp",
-        )
-        return {
-            "ok": outcome.success,
-            "action_type": action_type,
-            "endpoint": endpoint,
-            "error": outcome.error,
-        }
+            if result.outcomes:
+                outcome = result.outcomes[0]
+            else:
+                outcome = ActionOutcome(
+                    action_type=action_type,
+                    endpoint=endpoint,
+                    target_colonist_id=target_colonist_id,
+                    success=False,
+                    error=f"Unknown action endpoint: {endpoint!r}",
+                    parameters=action.parameters,
+                )
+            self.ledger.record_for_epoch(epoch, action, outcome)
+            self.emit(
+                EventType.ACTION_EXEC,
+                self.ledger.tick,
+                action_type=outcome.action_type,
+                target=outcome.target_colonist_id,
+                success=outcome.success,
+                error=outcome.error,
+                parameters=outcome.parameters,
+                via="mcp",
+                tick_epoch=epoch,
+            )
+            return {
+                "ok": outcome.success,
+                "action_type": action_type,
+                "endpoint": endpoint,
+                "error": outcome.error,
+            }
 
     async def read(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         """GET a READ_CATALOG endpoint by name."""
@@ -119,13 +118,13 @@ class McpSession:
             path = f"{path}?{query}"
         return await self.client.call(str(entry.get("method", "GET")), path)
 
-    def brief_text(self) -> str:
+    def brief_text(self, *, full: bool = False) -> str:
         if not self.ledger.active or self.brief is None:
             return (
                 "No tick is in progress. The environment will prompt you when the "
                 "next turn starts."
             )
-        return self.brief.to_text()
+        return self.brief.to_text(full=full)
 
     def state_json(self) -> dict[str, Any]:
         if self.brief is None:

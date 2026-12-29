@@ -5,7 +5,11 @@ Framework-free: httpx only. No Felix SDK, no XAI / grok binary, no MCP import.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -14,19 +18,131 @@ from rle.agents.json_repair import try_parse_json
 from rle.harness.protocol import HarnessStepError
 from rle.harness.raw_openrouter.auth import DEFAULT_REFERER, DEFAULT_TITLE
 
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_DISCOUNT_ROUTE_RE = re.compile(r"/min\d+(?:/|$)")
+_MAX_RETRY_DELAY_S = 30.0
+
+
+class DiscountRouteUnavailableError(HarnessStepError):
+    """HTTP 404 on a Surplus ``/min{N}`` discount route (signals skipped_tick)."""
+
+
+@dataclass(frozen=True)
+class ChatCompletionResult:
+    """Completion payload paired with per-call routing and billing provenance."""
+
+    payload: dict[str, Any]
+    request_id: str | None = None
+    buyer_cost_micro: int | None = None
+    provider_pin: str | None = None
+    model_id: str | None = None
+
 
 def openrouter_headers(
     api_key: str,
     *,
     referer: str = DEFAULT_REFERER,
     title: str = DEFAULT_TITLE,
+    min_discount_pct: int | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    return {
+    headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "HTTP-Referer": referer,
         "X-Title": title,
     }
+    if min_discount_pct is not None:
+        headers["X-Min-Discount"] = str(int(min_discount_pct))
+    if extra_headers:
+        headers.update(extra_headers)
+    return headers
+
+
+def build_provider_routing(
+    *,
+    provider: str | None = None,
+    provider_order: list[str] | None = None,
+    providers_blocked: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Build an OpenRouter/Surplus ``provider`` routing constraint object."""
+    routing: dict[str, Any] = {}
+    if provider and provider.strip():
+        routing["only"] = [provider.strip()]
+        routing["allow_fallbacks"] = False
+    if provider_order:
+        cleaned = [p.strip() for p in provider_order if p and p.strip()]
+        if cleaned:
+            routing["order"] = cleaned
+    if providers_blocked:
+        cleaned = [p.strip() for p in providers_blocked if p and p.strip()]
+        if cleaned:
+            routing["ignore"] = cleaned
+    return routing or None
+
+
+def is_discount_route_url(
+    base_url: str,
+    *,
+    min_discount_pct: int | None = None,
+    routing_mode: str = "direct",
+) -> bool:
+    """True when requests target a discount-gated route where 404 means skip tick."""
+    if min_discount_pct is not None:
+        return True
+    if routing_mode == "surplus":
+        return True
+    return bool(_DISCOUNT_ROUTE_RE.search(base_url))
+
+
+def extract_request_id(
+    payload: dict[str, Any],
+    headers: Mapping[str, str] | None = None,
+) -> str | None:
+    if headers is not None:
+        for key in ("x-request-id", "x-si-request-id", "openrouter-request-id"):
+            val = headers.get(key)
+            if val:
+                return str(val)
+    return extract_generation_id(payload)
+
+
+def extract_buyer_cost_micro(
+    payload: dict[str, Any],
+    headers: Mapping[str, str] | None = None,
+) -> int | None:
+    """Extract integer micro-USD buyer cost from usage JSON or Surplus headers."""
+    usage = payload.get("usage")
+    raw: Any = usage.get("buyer_cost_micro") if isinstance(usage, dict) else None
+    if raw is None:
+        raw = payload.get("buyer_cost_micro")
+    if raw is None and headers is not None:
+        raw = headers.get("x-si-buyer-cost-micro")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_provider_pin(
+    payload: dict[str, Any],
+    headers: Mapping[str, str] | None = None,
+    *,
+    fallback_provider: str | None = None,
+) -> str | None:
+    raw = payload.get("provider")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if headers is not None:
+        for key in ("x-si-provider", "x-openrouter-provider"):
+            val = headers.get(key)
+            if val and val.strip():
+                return val.strip()
+    if fallback_provider and fallback_provider.strip():
+        return fallback_provider.strip()
+    return None
 
 
 def extract_generation_id(payload: dict[str, Any]) -> str | None:
@@ -153,15 +269,31 @@ def mcp_result_text(result: Any) -> str:
     return json.dumps(result, default=str) if result is not None else ""
 
 
-async def complete_chat(
+def _retry_delay_s(resp: httpx.Response, attempt: int, base_backoff_s: float) -> float:
+    retry_after = resp.headers.get("retry-after")
+    if retry_after:
+        try:
+            return min(_MAX_RETRY_DELAY_S, max(0.0, float(retry_after)))
+        except ValueError:
+            pass
+    return float(min(_MAX_RETRY_DELAY_S, base_backoff_s * (2 ** attempt)))
+
+
+async def complete_chat_with_meta(
     client: httpx.AsyncClient,
     *,
     model: str,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     path: str = "/chat/completions",
-) -> dict[str, Any]:
-    """POST one OpenAI-compat chat completion. Raises ``HarnessStepError``."""
+    provider_routing: dict[str, Any] | None = None,
+    is_discount_route: bool = False,
+    fallback_provider: str | None = None,
+    max_retries: int = 3,
+    retry_backoff_s: float = 1.0,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> ChatCompletionResult:
+    """POST one OpenAI-compat chat completion with bounded retries and provenance."""
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -170,10 +302,30 @@ async def complete_chat(
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
-    try:
-        resp = await client.post(path, json=body)
-    except httpx.HTTPError as exc:
-        raise HarnessStepError(f"OpenRouter request failed: {exc}") from exc
+    if provider_routing:
+        body["provider"] = provider_routing
+
+    resp: httpx.Response | None = None
+    attempts = max(0, max_retries) + 1
+    for attempt in range(attempts):
+        try:
+            resp = await client.post(path, json=body)
+        except httpx.HTTPError as exc:
+            if attempt + 1 < attempts:
+                await sleep_fn(min(_MAX_RETRY_DELAY_S, retry_backoff_s * (2 ** attempt)))
+                continue
+            raise HarnessStepError(f"OpenRouter request failed: {exc}") from exc
+
+        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+            await sleep_fn(_retry_delay_s(resp, attempt, retry_backoff_s))
+            continue
+        break
+
+    assert resp is not None
+    if resp.status_code == 404 and is_discount_route:
+        raise DiscountRouteUnavailableError(
+            f"Discount route unavailable (HTTP 404): {resp.text[:400]}",
+        )
     if resp.status_code != 200:
         raise HarnessStepError(
             f"OpenRouter HTTP {resp.status_code}: {resp.text[:800]}",
@@ -192,7 +344,49 @@ async def complete_chat(
         raise HarnessStepError(f"OpenRouter error: {msg}")
     if not data.get("choices"):
         raise HarnessStepError("OpenRouter completion had no choices")
-    return data
+
+    headers = {k.lower(): v for k, v in resp.headers.items()}
+    model_id = str(data.get("model") or model)
+    return ChatCompletionResult(
+        payload=data,
+        request_id=extract_request_id(data, headers),
+        buyer_cost_micro=extract_buyer_cost_micro(data, headers),
+        provider_pin=extract_provider_pin(
+            data, headers, fallback_provider=fallback_provider,
+        ),
+        model_id=model_id,
+    )
+
+
+async def complete_chat(
+    client: httpx.AsyncClient,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    path: str = "/chat/completions",
+    provider_routing: dict[str, Any] | None = None,
+    is_discount_route: bool = False,
+    fallback_provider: str | None = None,
+    max_retries: int = 3,
+    retry_backoff_s: float = 1.0,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> dict[str, Any]:
+    """POST one OpenAI-compat chat completion. Raises ``HarnessStepError``."""
+    result = await complete_chat_with_meta(
+        client,
+        model=model,
+        messages=messages,
+        tools=tools,
+        path=path,
+        provider_routing=provider_routing,
+        is_discount_route=is_discount_route,
+        fallback_provider=fallback_provider,
+        max_retries=max_retries,
+        retry_backoff_s=retry_backoff_s,
+        sleep_fn=sleep_fn,
+    )
+    return result.payload
 
 
 def _parse_arguments(raw: Any) -> dict[str, Any]:

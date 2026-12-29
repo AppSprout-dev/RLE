@@ -1,0 +1,31 @@
+schema_version: 1
+id: replay_hash_integrity
+scenario: Crashlanded Survival
+seed: 42
+tick_budget: 10
+mode: fixture
+harness: fixture
+model: fixture
+scoring_version: "1.2"
+expected:
+  - replay_hash_integrity
+pass_fail:
+  - judgment: replay_hash_integrity
+    receipt: replay_verification.json
+    match: object
+    all:
+      - path: format_version
+        eq: "1.0"
+      - path: scoring_version
+        eq: "1.2"
+      - path: all_state_hashes_verified
+        eq: true
+      - path: bundle_sha256_verified
+        eq: true
+      - path: max_abs_score_delta
+        eq: 0.0
+      - path: exact_match
+        eq: true
+    absent:
+      - reasoning_trace
+      - reasoning_traces

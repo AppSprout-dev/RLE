@@ -13,13 +13,15 @@ import pytest
 
 from rle.config import RLEConfig
 from rle.harness.brief import ScenarioBrief
-from rle.harness.protocol import HarnessStepError
+from rle.harness.protocol import HarnessContext, HarnessStepError
 from rle.harness.raw_openrouter.auth import (
     DEFAULT_BASE_URL,
     config_openrouter_key,
+    is_openrouter_base_url,
     resolve_api_key,
     resolve_base_url,
 )
+from rle.harness.raw_openrouter.harness import RawOpenRouterHarness
 from rle.harness.raw_openrouter.openai_compat import (
     assistant_message,
     complete_chat,
@@ -28,8 +30,10 @@ from rle.harness.raw_openrouter.openai_compat import (
     extract_usage,
     mcp_tool_to_openai,
     openai_tools_from_mcp,
+    openrouter_headers,
     parse_tool_call,
 )
+from rle.harness.raw_openrouter.options import RawOpenRouterOptions
 from rle.harness.raw_openrouter.plugin import PLUGIN, RAW_OPENROUTER_DESCRIPTION
 from rle.harness.registry import create_harness, get_plugin, harness_names, validate_options
 from tests.unit.test_harness_registry import _ctx
@@ -170,6 +174,142 @@ class TestAuthResolution:
     ) -> None:
         monkeypatch.setenv("OPENROUTER_API_KEY", "from-settings")
         assert config_openrouter_key() == "from-settings"
+
+    def test_openrouter_host_detection(self) -> None:
+        assert is_openrouter_base_url(None)
+        assert is_openrouter_base_url("https://openrouter.ai/api/v1")
+        assert is_openrouter_base_url("https://api.openrouter.ai/v1")
+        assert not is_openrouter_base_url("https://surplus.example/min80/v1")
+        assert not is_openrouter_base_url("https://proxy.example/v1")
+
+    def test_surplus_mode_reads_surplus_key_not_openrouter_fallback(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+        monkeypatch.setenv("SURPLUS_API_KEY", "sk-surplus")
+        assert resolve_api_key(
+            None, "from-config",
+            routing_mode="surplus",
+            base_url="https://surplus.example/min80/v1",
+        ) == "sk-surplus"
+        assert resolve_api_key(
+            "explicit-surplus", "from-config",
+            routing_mode="surplus",
+            base_url="https://surplus.example/min80/v1",
+        ) == "explicit-surplus"
+
+    def test_surplus_mode_without_surplus_key_does_not_fall_back(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+        monkeypatch.delenv("SURPLUS_API_KEY", raising=False)
+        assert resolve_api_key(
+            None, "from-config",
+            routing_mode="surplus",
+            base_url="https://surplus.example/v1",
+        ) is None
+
+    def test_non_openrouter_base_url_requires_explicit_key(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+        monkeypatch.delenv("SURPLUS_API_KEY", raising=False)
+        assert resolve_api_key(
+            None, "from-config",
+            routing_mode="direct",
+            base_url="https://proxy.example/v1",
+        ) is None
+        assert resolve_api_key(
+            "explicit-proxy", "from-config",
+            routing_mode="direct",
+            base_url="https://proxy.example/v1",
+        ) == "explicit-proxy"
+
+
+@requires_mcp
+class TestCredentialHeadersNeverLeak:
+    async def _started_harness(
+        self,
+        options: RawOpenRouterOptions,
+        *,
+        openrouter_key: str | None,
+    ) -> RawOpenRouterHarness:
+        harness = RawOpenRouterHarness(options)
+        cfg = RLEConfig(tick_interval=0.0, openrouter_api_key=openrouter_key)
+        harness._ctx = HarnessContext(config=cfg, client=_ctx().client)
+        await harness.start_agent("http://127.0.0.1:9/mcp")
+        return harness
+
+    async def test_surplus_header_uses_surplus_key_never_openrouter(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-must-not-leak")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-must-not-leak")
+        monkeypatch.setenv("SURPLUS_API_KEY", "sk-surplus-ok")
+        opts = RawOpenRouterOptions(
+            model="deepseek/deepseek-v4-pro",
+            base_url="https://surplus.example/min80/v1",
+            routing_mode="surplus",
+        )
+        harness = await self._started_harness(
+            opts, openrouter_key="sk-or-config-must-not-leak",
+        )
+        try:
+            assert harness._http is not None
+            auth = harness._http.headers.get("Authorization")
+            assert auth == "Bearer sk-surplus-ok"
+            assert "sk-or-must-not-leak" not in (auth or "")
+            assert "sk-openai-must-not-leak" not in (auth or "")
+            assert "sk-or-config-must-not-leak" not in (auth or "")
+            assert str(harness._http.base_url).startswith("https://surplus.example/")
+        finally:
+            await harness.stop_agent()
+
+    async def test_surplus_without_key_raises_and_never_builds_leaking_client(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-must-not-leak")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-must-not-leak")
+        monkeypatch.delenv("SURPLUS_API_KEY", raising=False)
+        harness = RawOpenRouterHarness(RawOpenRouterOptions(
+            model="deepseek/deepseek-v4-pro",
+            base_url="https://surplus.example/min80/v1",
+            routing_mode="surplus",
+        ))
+        harness._ctx = HarnessContext(
+            config=RLEConfig(
+                tick_interval=0.0, openrouter_api_key="sk-or-config-must-not-leak",
+            ),
+            client=_ctx().client,
+        )
+        with pytest.raises(HarnessStepError, match="SURPLUS_API_KEY"):
+            await harness.start_agent("http://127.0.0.1:9/mcp")
+        assert harness._http is None
+
+    async def test_custom_host_without_explicit_key_raises(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-must-not-leak")
+        monkeypatch.delenv("SURPLUS_API_KEY", raising=False)
+        harness = RawOpenRouterHarness(RawOpenRouterOptions(
+            model="google/gemini-3.8-flash",
+            base_url="https://proxy.example/v1",
+            routing_mode="direct",
+        ))
+        harness._ctx = HarnessContext(
+            config=RLEConfig(tick_interval=0.0, openrouter_api_key="sk-or-must-not-leak"),
+            client=_ctx().client,
+        )
+        with pytest.raises(HarnessStepError, match="non-OpenRouter host"):
+            await harness.start_agent("http://127.0.0.1:9/mcp")
+        assert harness._http is None
+
+    def test_openrouter_headers_helper_still_sets_bearer(self) -> None:
+        hdrs = openrouter_headers("sk-or-test")
+        assert hdrs["Authorization"] == "Bearer sk-or-test"
 
 
 class TestOpenAICompatParsing:
@@ -389,3 +529,35 @@ class TestCreateRequiresKey:
             {"api_key": "sk-or-test", "model": "google/gemini-3.8-flash"},
         )
         assert harness.name == "raw-openrouter"
+
+    def test_create_surplus_refuses_openrouter_fallback(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-must-not-leak")
+        monkeypatch.delenv("SURPLUS_API_KEY", raising=False)
+        ctx = _ctx()
+        ctx.config = RLEConfig(tick_interval=0.0, openrouter_api_key="sk-or-must-not-leak")
+        with pytest.raises(Exception, match="SURPLUS_API_KEY"):
+            create_harness(
+                "raw-openrouter",
+                ctx,
+                {
+                    "model": "deepseek/deepseek-v4-pro",
+                    "base_url": "https://surplus.example/min80/v1",
+                    "routing_mode": "surplus",
+                },
+            )
+
+    def test_available_ok_with_only_surplus_key(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if find_spec("mcp") is None:
+            pytest.skip("mcp extra not installed")
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.setenv("SURPLUS_API_KEY", "sk-surplus")
+        with patch(
+            "rle.harness.raw_openrouter.plugin.config_openrouter_key",
+            return_value=None,
+        ):
+            assert PLUGIN.available().ok

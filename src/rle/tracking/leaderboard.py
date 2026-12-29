@@ -45,6 +45,10 @@ class LeaderboardEntry(BaseModel):
     significance_vs_baseline: dict[str, str] = {}
     timestamp: str = ""
     git_commit: str = ""
+    routing_mode: str = "direct"
+    pass_hat_k: dict[int, float] = {}
+    paired_win_rate: float | None = None
+    paired_delta_ci: tuple[float, float] | None = None
 
     @property
     def label(self) -> str:
@@ -54,6 +58,27 @@ class LeaderboardEntry(BaseModel):
 def _run_harness(entry: dict[str, Any]) -> str:
     harness = entry.get("harness")
     return str(harness) if harness else LEGACY_HARNESS
+
+
+def _run_routing_mode(entry: dict[str, Any]) -> str:
+    raw = entry.get("routing_mode")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    cost_block = _cost_block(entry)
+    raw = cost_block.get("routing_mode")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    opts = entry.get("harness_options")
+    if isinstance(opts, dict):
+        raw = opts.get("routing_mode")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return "direct"
+
+
+def _routing_tier(routing_mode: str) -> str:
+    """Collapse routed/surplus screening modes into 'routed' vs 'direct'."""
+    return "direct" if routing_mode == "direct" else "routed"
 
 
 def _clean_scenarios(run: dict[str, Any]) -> list[dict[str, Any]]:
@@ -108,13 +133,17 @@ class Leaderboard:
 
     def from_history(self, history: list[dict[str, Any]]) -> list[LeaderboardEntry]:
         """Build sorted leaderboard from benchmark_history.jsonl entries."""
-        by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         for entry in history:
-            key = (_run_harness(entry), str(entry.get("model", "unknown")))
+            key = (
+                _run_harness(entry),
+                str(entry.get("model", "unknown")),
+                _run_routing_mode(entry),
+            )
             by_key.setdefault(key, []).append(entry)
 
         entries: list[LeaderboardEntry] = []
-        for (harness, model), runs in by_key.items():
+        for (harness, model, routing_mode), runs in by_key.items():
             latest = runs[-1]
             scenario_scores = _collect_scenario_scores(runs)
             scenario_means = {k: sum(v) / len(v) for k, v in scenario_scores.items()}
@@ -160,6 +189,7 @@ class Leaderboard:
                 scenarios=scenario_means,
                 timestamp=str(latest.get("timestamp", "")),
                 git_commit=str(latest.get("git_commit", "")),
+                routing_mode=routing_mode,
             ))
 
         entries.sort(key=lambda e: e.composite_score, reverse=True)
@@ -225,17 +255,27 @@ class Leaderboard:
             f.write("\n".join(lines) + "\n")
 
     def pareto_frontier(
-        self, entries: list[LeaderboardEntry],
+        self,
+        entries: list[LeaderboardEntry],
+        *,
+        routing_mode: str | None = None,
     ) -> list[LeaderboardEntry]:
         """Return entries on the cost-accuracy Pareto frontier.
 
         An entry is Pareto-optimal if no other *metered* entry has both
         higher composite_score AND lower total_cost_usd.
 
+        When ``routing_mode`` is supplied (``"direct"`` or ``"routed"``),
+        filtering compares only rows in that routing tier so routed/surplus
+        screening runs stay clearly separated from direct-provider cells.
+
         Rows whose ``cost_source`` is not billed/estimated/console (unknown
         $0) are omitted — they must never appear as a cheap Pareto point.
         """
         metered = [e for e in entries if is_pareto_cost_source(e.cost_source)]
+        if routing_mode is not None:
+            tier = _routing_tier(routing_mode)
+            metered = [e for e in metered if _routing_tier(e.routing_mode) == tier]
         frontier: list[LeaderboardEntry] = []
         for entry in metered:
             dominated = any(
@@ -252,3 +292,13 @@ class Leaderboard:
                 frontier.append(entry)
         frontier.sort(key=lambda e: e.composite_score, reverse=True)
         return frontier
+
+    def pareto_by_routing_mode(
+        self,
+        entries: list[LeaderboardEntry],
+    ) -> dict[str, list[LeaderboardEntry]]:
+        """Separate cost-accuracy Pareto frontiers for direct vs routed cells."""
+        return {
+            "direct": self.pareto_frontier(entries, routing_mode="direct"),
+            "routed": self.pareto_frontier(entries, routing_mode="routed"),
+        }

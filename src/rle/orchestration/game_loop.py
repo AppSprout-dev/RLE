@@ -42,6 +42,7 @@ from rle.scoring.metrics import MetricContext
 from rle.scoring.recorder import TimeSeriesRecorder
 from rle.tracking.cost_tracker import CostTracker
 from rle.tracking.event_log import EventLog, EventType
+from rle.tracking.replay import ReplayRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ class RLEGameLoop:
         harness: BaseHarness | None = None,
         harness_context: HarnessContext | None = None,
         scenario: ScenarioConfig | None = None,
+        replay_recorder: ReplayRecorder | None = None,
     ) -> None:
         """``harness`` is the modern entry point (pass the ``harness_context``
         it was created with so both sides share one client/event log).
@@ -124,6 +126,7 @@ class RLEGameLoop:
         self._auto_dismiss_dialogs = auto_dismiss_dialogs
         self._camera_director = camera_director
         self._speed_keepalive_s = speed_keepalive_s
+        self._replay_recorder = replay_recorder
 
         self._harness: BaseHarness = harness or build_legacy_harness(
             agents,
@@ -236,7 +239,8 @@ class RLEGameLoop:
                 EventType.ERROR, tick_num, agent=self._harness.name,
                 error_type="harness_timeout", timeout_s=timeout,
             )
-            step = empty
+            recovered = await self._harness.on_step_timeout(state, tick_num)
+            step = recovered if recovered is not None else empty
         except HarnessStepError as exc:
             logger.warning(
                 "Harness %s step failed (tick %d): %s", self._harness.name, tick_num, exc,
@@ -489,6 +493,8 @@ class RLEGameLoop:
             extras=step.extras,
         )
         self._tick_results.append(result)
+        if self._replay_recorder is not None:
+            self._replay_recorder.record_tick(tick_num, state, result)
 
         # 10. Update metric context and evaluate scenario
         self._update_metric_context(result, state, tick_num)

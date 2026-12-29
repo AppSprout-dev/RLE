@@ -133,6 +133,15 @@ class BaseHarness(ABC):
         for observer in self.observers:
             observer.on_tick_end(state.colony.tick, state.colony.day, step, execution, score)
 
+    async def on_step_timeout(self, state: GameState, tick: int) -> StepResult | None:
+        """Drain/close hook called when loop-level ``tick_timeout_s`` cancels ``step()``.
+
+        Harnesses that apply writes during their turn (e.g. MCP harnesses) override
+        this to fence new writes, drain in-flight calls, and return the real
+        ``StepResult`` so already-executed writes are never dropped.
+        """
+        return None
+
     async def teardown(self) -> None:
         return None
 
