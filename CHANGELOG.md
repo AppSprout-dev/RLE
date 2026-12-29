@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.8.0](https://github.com/AppSprout-dev/RLE/compare/rimworld-learning-environment-v0.7.4...rimworld-learning-environment-v0.8.0) (2026-12-29)
+
+
+### Features
+
+* **brief:** add recoverable delta-encoded ScenarioBrief compression ([3903096](https://github.com/AppSprout-dev/RLE/commit/39030960cf78bb7b4027e7c645b8e37284c7c796))
+* **cli:** wire --brief-mode and --replay-bundle into run entrypoints ([a58bdc9](https://github.com/AppSprout-dev/RLE/commit/a58bdc9097d1ab08dd9776d9052a4aecf89f81a1))
+* deterministically verifiable eval engine (MCP fencing, stateful replay/ATIF, delta briefs, Surplus routing, pass^k & manifests) ([f24a865](https://github.com/AppSprout-dev/RLE/commit/f24a86588711384ae7a493f5569e2604fd34c125))
+* **replay:** stateful offline simulator, keyframe+delta bundle, ATIF v2.0, and rescorer ([061fa37](https://github.com/AppSprout-dev/RLE/commit/061fa37fe9c69c48cfa7e174ab2248d0fce087f8))
+* **routing:** Surplus-ready OpenAI-compat routing, 404 skip-tick, and cost provenance ([eceaa34](https://github.com/AppSprout-dev/RLE/commit/eceaa349deb102ce8faccc4e69d60bdf7a87f6d4))
+* **stats:** add pass^k, paired-seed CIs, routed Pareto, spread manifest, HF guard, and challenge packs ([dec8f69](https://github.com/AppSprout-dev/RLE/commit/dec8f69936b45045fecf13797531d8a97d0ab871))
+
+
+### Bug Fixes
+
+* **auth:** never send OpenRouter fallback keys to non-OpenRouter hosts ([8db5a3d](https://github.com/AppSprout-dev/RLE/commit/8db5a3d02083d254d39c09846c2317e660c4617c))
+* **harness:** keep metering when a discount 404 lands mid-turn ([1bfe405](https://github.com/AppSprout-dev/RLE/commit/1bfe405b35bd885b9e2d7099d7ef81cb132d93c9))
+* **mcp:** fence per-tick write ledger, drain on timeout, and align scoring parity ([31aa00f](https://github.com/AppSprout-dev/RLE/commit/31aa00fbd1532ce8cc80847aaa42bb41b9189999))
+
 ## [0.7.4](https://github.com/AppSprout-dev/RLE/compare/rimworld-learning-environment-v0.7.3...rimworld-learning-environment-v0.7.4) (2026-10-21)
 
 
